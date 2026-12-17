@@ -45,7 +45,7 @@ goto parse_args
 :args_done
 
 if not defined BLENDER (
-  echo [ERROR] Pass the Blender executable, for example: install.bat "C:\Blender\blender.exe"
+  echo [ERROR] Pass the Blender executable, for example: install.bat "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"
   goto finish
 )
 if not exist "%BLENDER%" (
