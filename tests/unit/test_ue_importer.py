@@ -106,3 +106,28 @@ def test_manifest_file_and_content_folder_path_security(tmp_path):
     for bad_folder in ("/Engine/Materials", "/Game/../Engine", "", "C:/Temp"):
         with pytest.raises(ValueError, match="Invalid UE Content destination folder"):
             ue_import_vat._normalize_content_folder(bad_folder)
+
+
+def test_fs_path_to_game_path_and_uasset_conversion(tmp_path):
+    """系统目录/文件选择器选中的 UE Content 路径正确换算为 /Game/... 且拒绝越界路径"""
+    content = tmp_path / "Content"
+    sub = content / "Developers" / "soryuzhang" / "Collections"
+    sub.mkdir(parents=True)
+    mat_file = content / "ArtResourceHD" / "Master" / "M_SBD_VAT.uasset"
+    mat_file.parent.mkdir(parents=True)
+    mat_file.write_text("stub", encoding="utf-8")
+
+    assert ue_import_vat._fs_path_to_game_path(content, content) == "/Game"
+    assert (
+        ue_import_vat._fs_path_to_game_path(sub, content)
+        == "/Game/Developers/soryuzhang/Collections"
+    )
+    assert (
+        ue_import_vat._fs_uasset_to_game_path(mat_file, content)
+        == "/Game/ArtResourceHD/Master/M_SBD_VAT"
+    )
+
+    with pytest.raises(ValueError, match="inside UE Content"):
+        ue_import_vat._fs_path_to_game_path(tmp_path, content)
+    with pytest.raises(ValueError, match=r"\.uasset"):
+        ue_import_vat._fs_uasset_to_game_path(content / "not_asset.png", content)

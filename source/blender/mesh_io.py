@@ -68,15 +68,20 @@ def append_bounds_triangles(obj, bounds_triangles):
     try:
         bm.from_mesh(mesh)
         vat_uv_layer = bm.loops.layers.uv.get("VAT_UV")
+        # 按名称排除 VAT_UV (bmesh BMLayerItem 不可按 != 直接判等), 为其余 UV 层写入非退化三角 UV 消除零切线告警
+        other_uv_layers = [layer for name, layer in bm.loops.layers.uv.items() if name != "VAT_UV"]
+        tri_uv0 = ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0))
         for key in ("min_tri_bl", "max_tri_bl"):
             tri_pts = bounds_triangles.get(key)
             if not tri_pts or len(tri_pts) != 3:
                 continue
             verts = [bm.verts.new(pt) for pt in tri_pts]
             face = bm.faces.new(verts)
-            if vat_uv_layer is not None:
-                for loop in face.loops:
+            for idx, loop in enumerate(face.loops):
+                if vat_uv_layer is not None:
                     loop[vat_uv_layer].uv = (0.0, 0.0)
+                for layer in other_uv_layers:
+                    loop[layer].uv = tri_uv0[idx]
         bm.to_mesh(mesh)
         mesh.update()
     finally:
@@ -124,7 +129,8 @@ def export_vat_model(
             object_types={"MESH"},
             use_mesh_modifiers=False,
             use_mesh_modifiers_render=False,
-            mesh_smooth_type="OFF",
+            # 写入面级平滑组信息, 避免 UE4/UE5 导入 FBX 时报 "No smoothing group information was found"
+            mesh_smooth_type="FACE",
             use_subsurf=False,
             use_mesh_edges=False,
             use_tspace=include_tangents,

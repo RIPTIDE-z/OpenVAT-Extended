@@ -15,6 +15,7 @@
 
 import json
 import math
+import os
 from pathlib import Path
 
 try:
@@ -263,9 +264,11 @@ def _apply_mi_parameters(mi_asset, parent_mat, preset, textures_map, overrides):
 
     bmin = preset.get("Bound Min", [0.0, 0.0, 0.0])
     bmax = preset.get("Bound Max", [0.0, 0.0, 0.0])
+    speed = overrides.get("playback_speed")
     scalar_bindings = {
         "Houdini FPS": float(preset.get("Houdini FPS", 30.0)),
         "Display Frame": float(preset.get("Display Frame", 1.0)),
+        "Playback Speed": float(1.0 if speed is None else speed),
         "Bound Min X": float(bmin[0]),
         "Bound Min Y": float(bmin[1]),
         "Bound Min Z": float(bmin[2]),
@@ -300,6 +303,7 @@ def _create_or_update_material_instance(
     *,
     use_legacy_bounds=None,
     auto_playback=None,
+    playback_speed=1.0,
 ):
     """基于指定父材质创建或更新 MaterialInstanceConstant, 绝不修改父材质本身"""
     parent_mat = unreal.EditorAssetLibrary.load_asset(parent_material_path)
@@ -325,7 +329,11 @@ def _create_or_update_material_instance(
         parent_mat,
         preset,
         textures_map,
-        {"use_legacy_bounds": use_legacy_bounds, "auto_playback": auto_playback},
+        {
+            "use_legacy_bounds": use_legacy_bounds,
+            "auto_playback": auto_playback,
+            "playback_speed": playback_speed,
+        },
     )
     mel.update_material_instance(mi_asset)
     _notify_asset_changed(mi_asset)
@@ -411,19 +419,26 @@ def _run_in_editor_checks(
         record("legacy_bounds_decode", bounds_ok, f"decoded={decoded_bounds}")
 
     # 4. 校验材质实例已绑定父材质、贴图并赋给静态网格 0 号槽
-    mel = unreal.MaterialEditingLibrary
-    pos_bound = mel.get_material_instance_texture_parameter_value(mi_asset, "Position Texture")
-    record("mi_position_texture_bound", pos_bound == textures_map["position"], f"bound={pos_bound}")
-    if textures_map.get("rotation") is not None:
-        rot_bound = mel.get_material_instance_texture_parameter_value(mi_asset, "Rotation Texture")
+    if mi_asset is not None:
+        mel = unreal.MaterialEditingLibrary
+        pos_bound = mel.get_material_instance_texture_parameter_value(mi_asset, "Position Texture")
         record(
-            "mi_rotation_texture_bound",
-            rot_bound == textures_map["rotation"],
-            f"bound={rot_bound}",
+            "mi_position_texture_bound",
+            pos_bound == textures_map["position"],
+            f"bound={pos_bound}",
         )
-    if assign_material:
-        mat0 = mesh_asset.get_material(0)
-        record("mesh_material_assigned", mat0 == mi_asset, f"slot0={mat0}")
+        if textures_map.get("rotation") is not None:
+            rot_bound = mel.get_material_instance_texture_parameter_value(
+                mi_asset, "Rotation Texture"
+            )
+            record(
+                "mi_rotation_texture_bound",
+                rot_bound == textures_map["rotation"],
+                f"bound={rot_bound}",
+            )
+        if assign_material:
+            mat0 = mesh_asset.get_material(0)
+            record("mesh_material_assigned", mat0 == mi_asset, f"slot0={mat0}")
 
     return checks, decoded_bounds
 
@@ -444,28 +459,38 @@ def _import_manifest_textures(manifest, base_dir, dest_folder):
 def import_vat_asset(
     vat_json_path,
     dest_content_folder,
-    parent_material_path,
+    parent_material_path="",
     *,
-    use_legacy_bounds=None,
+    create_material=True,
     auto_playback=None,
-    assign_material=True,
+    playback_speed=1.0,
     save_assets=True,
+    **options,
 ):
     """消费 *.vat.json 在 UE4/UE5 中一键导入模型、贴图、生成材质实例并执行验收检查
 
     vat_json_path Blender 导出的 *.vat.json 清单绝对路径
     dest_content_folder UE Content 目标目录 (如 "/Game/VFX/VAT/Glass")
-    parent_material_path 父材质资产路径 (由调用方显式指定, 脚本不硬编码也不修改父材质)
-    use_legacy_bounds 可选布尔覆写, 控制是否强制使用 Legacy Bounds 标量参数
+    parent_material_path 父材质资产路径 (create_material=True 时必填, 脚本不修改父材质)
+    create_material 为 True 时基于父材质创建并配置 MaterialInstanceConstant
     auto_playback 可选布尔覆写, 控制材质实例是否开启 Auto Playback
-    assign_material 为 True 时将生成的材质实例赋给静态网格 0 号材质槽
+    playback_speed 写入材质实例的 Playback Speed 初始播放倍率 (默认 1.0)
     save_assets 为 True 时自动保存本次导入与创建的全部资产
+    options 可选关键字项: use_legacy_bounds (bool|None)、assign_material (bool, 默认 True)、
+        sync_browser (bool, 默认 False)
     返回 包含 passed、assets、decoded_bounds 与 checks 列表的验收报告字典
     """
+    use_legacy_bounds = options.pop("use_legacy_bounds", None)
+    assign_material = bool(options.pop("assign_material", True))
+    sync_browser = bool(options.pop("sync_browser", False))
+    if options:
+        raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(options))}")
     if unreal is None:
         raise RuntimeError("import_vat_asset must be executed inside Unreal Engine Python")
-    if not parent_material_path:
-        raise ValueError("parent_material_path must be explicitly provided")
+    if create_material and not parent_material_path:
+        raise ValueError(
+            "parent_material_path must be explicitly provided when create_material=True"
+        )
 
     manifest, base_dir = load_vat_manifest(vat_json_path)
     dest_folder = _ensure_content_folder(dest_content_folder)
@@ -481,21 +506,23 @@ def import_vat_asset(
     # 2. 导入位置贴图与可选四元数旋转贴图
     textures_map = _import_manifest_textures(manifest, base_dir, dest_folder)
 
-    # 3. 基于父材质创建材质实例 (不改动父材质)
+    # 3. 按需基于父材质创建材质实例 (不改动父材质)
     preset = manifest["engine_presets"]["ue_vat3_sbd"]
-    mi_asset = _create_or_update_material_instance(
-        dest_folder,
-        f"MI_{stem}",
-        parent_material_path,
-        preset,
-        textures_map,
-        use_legacy_bounds=use_legacy_bounds,
-        auto_playback=auto_playback,
-    )
-
-    if assign_material:
-        mesh_asset.set_material(0, mi_asset)
-        _notify_asset_changed(mesh_asset)
+    mi_asset = None
+    if create_material:
+        mi_asset = _create_or_update_material_instance(
+            dest_folder,
+            f"MI_{stem}",
+            parent_material_path,
+            preset,
+            textures_map,
+            use_legacy_bounds=use_legacy_bounds,
+            auto_playback=auto_playback,
+            playback_speed=playback_speed,
+        )
+        if assign_material:
+            mesh_asset.set_material(0, mi_asset)
+            _notify_asset_changed(mesh_asset)
 
     # 4. 运行编辑器内验收检查并按需保存全部资产
     default_legacy = preset.get("static_switches", {}).get(
@@ -508,7 +535,7 @@ def import_vat_asset(
         mi_asset,
         manifest,
         expect_legacy=expect_legacy,
-        assign_material=assign_material,
+        assign_material=assign_material and create_material,
     )
 
     asset_paths = [
@@ -519,12 +546,14 @@ def import_vat_asset(
     if save_assets:
         for path in asset_paths:
             unreal.EditorAssetLibrary.save_asset(path, only_if_is_dirty=False)
+    if sync_browser:
+        unreal.EditorAssetLibrary.sync_browser_to_objects(asset_paths)
 
     return {
         "passed": all(c["passed"] for c in checks),
         "assets": {
             "mesh": mesh_asset.get_path_name(),
-            "material_instance": mi_asset.get_path_name(),
+            "material_instance": mi_asset.get_path_name() if mi_asset else None,
             "position_texture": textures_map["position"].get_path_name(),
             "rotation_texture": (
                 textures_map["rotation"].get_path_name() if textures_map["rotation"] else None
@@ -533,3 +562,610 @@ def import_vat_asset(
         "decoded_bounds": decoded_bounds,
         "checks": checks,
     }
+
+
+def _fs_path_to_game_path(fs_path, content_root):
+    """将 UE Content 目录下的本地文件夹路径转换为 /Game/... 资产目录路径
+
+    fs_path 用户在系统文件夹选择器中选中的本地目录路径
+    content_root UE 工程的本地 Content 根目录绝对路径
+    返回 标准化后的 /Game 或 /Game/... 路径, 不在 Content 内时抛出 ValueError
+    """
+    root = Path(content_root).resolve()
+    target = Path(fs_path).resolve()
+    try:
+        rel = target.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Selected folder must be inside UE Content directory: {root}") from exc
+    parts = [p for p in rel.parts if p and p != "."]
+    return "/Game" if not parts else "/Game/" + "/".join(parts)
+
+
+def _fs_uasset_to_game_path(uasset_path, content_root):
+    """将 UE Content 目录下的 .uasset 本地文件路径转换为 /Game/... 资产路径
+
+    uasset_path 用户在系统文件选择器中选中的 .uasset 文件路径
+    content_root UE 工程的本地 Content 根目录绝对路径
+    返回 不含扩展名的 /Game/... 资产路径, 非 .uasset 或越界时抛出 ValueError
+    """
+    p = Path(uasset_path).resolve()
+    if p.suffix.lower() != ".uasset":
+        raise ValueError(f"Selected file must be a UE .uasset file: {p.name}")
+    folder_game = _fs_path_to_game_path(p.parent, content_root)
+    return f"{folder_game}/{p.stem}"
+
+
+def _get_content_root():
+    """获取当前 UE 工程本地 Content 根目录绝对 Path"""
+    raw = unreal.Paths.project_content_dir()
+    if hasattr(unreal.Paths, "convert_relative_path_to_full"):
+        raw = unreal.Paths.convert_relative_path_to_full(raw)
+    return Path(raw).resolve()
+
+
+def _game_path_to_fs_dir(game_path, content_root):
+    """将 /Game/... 目录路径映射回本地初始浏览目录, 不存在时回退到 Content 根目录"""
+    try:
+        norm = _normalize_content_folder(game_path)
+    except ValueError:
+        return content_root
+    sub = norm[len("/Game") :].lstrip("/")
+    candidate = (content_root / sub) if sub else content_root
+    return candidate if candidate.is_dir() else content_root
+
+
+def _normalize_cb_folder(raw_path):
+    """把 UE Content Browser 返回的 /All/Game/... 或 /Game/... 标准化为 /Game/..."""
+    p = str(raw_path or "").strip()
+    if p.startswith("/All/Game"):
+        p = p[len("/All") :]
+    return p if p.startswith("/Game") else ""
+
+
+def _detect_cb_folder(eul):
+    """兼容 UE4.26/UE5 读取 Content Browser 当前选中目录"""
+    for getter in (
+        "get_current_content_browser_path",
+        "get_selected_folder_paths",
+        "get_selected_path_view_folder_paths",
+    ):
+        fn = getattr(eul, getter, None)
+        if fn is None:
+            continue
+        try:
+            val = fn()
+            first = val[0] if isinstance(val, (list, tuple)) and val else val
+            norm = _normalize_cb_folder(first)
+            if norm:
+                return norm
+        except Exception:
+            pass
+    return ""
+
+
+def _detect_editor_defaults():
+    """读取 UE Content Browser 当前选中目录或选中资产所在目录与父材质, 兼容 UE4/UE5"""
+    dest = "/Game/VAT"
+    parent_mat = ""
+    if unreal is None:
+        return dest, parent_mat
+    eul = getattr(unreal, "EditorUtilityLibrary", None)
+    if eul is None:
+        return dest, parent_mat
+
+    cb_folder = _detect_cb_folder(eul)
+    if cb_folder:
+        dest = cb_folder
+
+    # 读取选中资产: 若选中材质则自动填父材质, 若未读到目录则回退为选中资产所在目录
+    try:
+        for asset in getattr(eul, "get_selected_assets", lambda: ())():
+            pkg_path = asset.get_path_name().split(".")[0]
+            if dest == "/Game/VAT" and "/" in pkg_path:
+                folder = _normalize_cb_folder(pkg_path.rsplit("/", 1)[0])
+                if folder:
+                    dest = folder
+            if not parent_mat and isinstance(asset, (unreal.Material, unreal.MaterialInstance)):
+                parent_mat = pkg_path
+    except Exception:
+        pass
+    return dest, parent_mat
+
+
+def _execute_dialog_import(root, messagebox, state):
+    """校验弹窗表单并执行 import_vat_asset, 成功返回验收报告, 失败弹窗提示并返回 None"""
+    jpath = state["json"].get().strip()
+    if not jpath:
+        messagebox.showwarning("Missing File", "请先选择 *.vat.json 清单文件。", parent=root)
+        return None
+    create_mi = bool(state["create_mi"].get())
+    parent_path = state["mat"].get().strip()
+    if create_mi and not parent_path:
+        messagebox.showwarning(
+            "Missing Parent Material",
+            "勾选创建材质实例时请填写父材质路径, 或取消勾选仅导入模型与贴图。",
+            parent=root,
+        )
+        return None
+    try:
+        speed = float(state["speed"].get().strip() or "1.0")
+    except ValueError:
+        messagebox.showerror("Invalid Speed", "播放速度倍率必须为数字。", parent=root)
+        return None
+    try:
+        rep = import_vat_asset(
+            vat_json_path=jpath,
+            dest_content_folder=state["dest"].get().strip(),
+            parent_material_path=parent_path,
+            create_material=create_mi,
+            auto_playback=bool(state["auto_play"].get()),
+            playback_speed=speed,
+            assign_material=create_mi,
+            save_assets=True,
+            sync_browser=True,
+        )
+    except Exception as exc:
+        messagebox.showerror("Import Failed", str(exc), parent=root)
+        return None
+    summary = "\n".join(f"[{'PASS' if c['passed'] else 'FAIL'}] {c['name']}" for c in rep["checks"])
+    title = "Import Succeeded" if rep["passed"] else "Import Completed With Warnings"
+    messagebox.showinfo(title, f"Mesh: {rep['assets']['mesh']}\n\n{summary}", parent=root)
+    return rep
+
+
+def _browse_manifest(root, filedialog, state, default_json_dir):
+    """选择 *.vat.json 清单: 优先调用 UE 原生 C++ 文件选择框 (规避 Windows COM 冲突), 否则回退 Tk"""
+    root.attributes("-topmost", False)
+    root.update()
+    picked = ""
+    try:
+        picker = getattr(unreal, "CAFilePickerStatics", None) if unreal is not None else None
+        if picker is not None and hasattr(picker, "ca_open_file_picker"):
+            res = picker.ca_open_file_picker(
+                "OpenVAT Manifest (*.vat.json)|*.vat.json|JSON Files (*.json)|*.json"
+            )
+            picked = str(res or "").strip()
+        else:
+            cur = state["json"].get().strip()
+            init_dir = (
+                str(Path(cur).parent)
+                if cur and Path(cur).parent.is_dir()
+                else (default_json_dir or None)
+            )
+            picked = filedialog.askopenfilename(
+                parent=root,
+                title="选择 OpenVAT *.vat.json 清单文件",
+                initialdir=init_dir,
+                filetypes=[("OpenVAT Manifest", "*.vat.json"), ("JSON Files", "*.json")],
+            )
+    finally:
+        root.lift()
+        root.focus_force()
+    if picked:
+        state["json"].set(picked)
+
+
+def _list_subfolders(fs_dir):
+    """使用 os.scandir 零额外 stat 枚举单层子目录名 (跳过隐藏与 _svn 目录, 毫秒级响应)"""
+    names = []
+    try:
+        with os.scandir(fs_dir) as it:
+            for entry in it:
+                if not entry.name.startswith((".", "_svn")) and entry.is_dir(follow_symlinks=False):
+                    names.append(entry.name)
+    except OSError:
+        return []
+    return sorted(names, key=str.lower)
+
+
+def _populate_tree_node(tree, node_fs, parent_id, fs_dir, loaded_nodes):
+    """纯懒加载展开单层子节点, 绝不预扫描孙目录以免在大项目中触发海量磁盘 IO"""
+    for child in tree.get_children(parent_id):
+        tree.delete(child)
+    for sub_name in _list_subfolders(fs_dir):
+        sub_fs = fs_dir / sub_name
+        cid = tree.insert(parent_id, "end", text=sub_name)
+        node_fs[cid] = sub_fs
+        # 仅放轻量占位节点而不提前扫描 sub_fs, 等用户真正点击展开该目录时再加载
+        tree.insert(cid, "end", text="...")
+    loaded_nodes.add(parent_id)
+
+
+def _expand_tree_to_game_path(tree, node_fs, root_id, content_root, game_path, loaded_nodes):
+    """沿当前目标路径逐级展开目录树并高亮定位 (仅扫描路径上的少数层级, 不碰其他大目录)"""
+    try:
+        norm = _normalize_content_folder(game_path)
+    except ValueError:
+        return root_id
+    parts = [p for p in norm[len("/Game") :].split("/") if p]
+    cur_id = root_id
+    cur_fs = content_root
+    for part in parts:
+        if cur_id not in loaded_nodes:
+            _populate_tree_node(tree, node_fs, cur_id, cur_fs, loaded_nodes)
+        match_id = None
+        for cid in tree.get_children(cur_id):
+            if tree.item(cid, "text").lower() == part.lower():
+                match_id = cid
+                break
+        if match_id is None:
+            break
+        tree.item(cur_id, open=True)
+        cur_id = match_id
+        cur_fs = node_fs[cur_id]
+    tree.selection_set(cur_id)
+    tree.focus(cur_id)
+    tree.see(cur_id)
+    return cur_id
+
+
+def _pick_ue_folder_popup(root, tk, ttk, simpledialog, state, content_root):
+    """在窗口内弹出极速懒加载 UE /Game 目录树浏览器 (自适应高分屏行高, 零孙目录预扫)"""
+    from tkinter import font as tkfont
+
+    line_h = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+    row_h = max(28, int(line_h * 1.6))
+
+    win = tk.Toplevel(root)
+    win.title("选择 UE Content 目标目录 (/Game)")
+    win.geometry(f"{max(600, line_h * 28)}x{max(480, line_h * 22)}")
+    win.transient(root)
+    win.grab_set()
+
+    style = ttk.Style(win)
+    style.configure("VATFolder.Treeview", rowheight=row_h)
+
+    cur_label = tk.StringVar(value=state["dest"].get().strip() or "/Game")
+    tk.Label(win, textvariable=cur_label, anchor="w").pack(fill="x", padx=10, pady=(8, 4))
+
+    frame = tk.Frame(win)
+    frame.pack(fill="both", expand=True, padx=10, pady=4)
+    tree = ttk.Treeview(frame, show="tree", style="VATFolder.Treeview")
+    ybar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+    xbar = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+    tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+    tree.grid(row=0, column=0, sticky="nsew")
+    ybar.grid(row=0, column=1, sticky="ns")
+    xbar.grid(row=1, column=0, sticky="ew")
+    frame.rowconfigure(0, weight=1)
+    frame.columnconfigure(0, weight=1)
+
+    root_id = tree.insert("", "end", text="/Game", open=True)
+    node_fs = {root_id: content_root}
+    loaded_nodes = set()
+    _populate_tree_node(tree, node_fs, root_id, content_root, loaded_nodes)
+    _expand_tree_to_game_path(tree, node_fs, root_id, content_root, cur_label.get(), loaded_nodes)
+
+    def on_open(_event):
+        sel = tree.focus()
+        if sel in node_fs and sel not in loaded_nodes:
+            _populate_tree_node(tree, node_fs, sel, node_fs[sel], loaded_nodes)
+
+    def on_select(_event):
+        sel = tree.focus()
+        if sel in node_fs:
+            cur_label.set(_fs_path_to_game_path(node_fs[sel], content_root))
+
+    def create_subfolder():
+        sel = tree.focus() or root_id
+        base_fs = node_fs.get(sel, content_root)
+        name = simpledialog.askstring("新建子目录", "请输入新文件夹名称:", parent=win)
+        if not name or not name.strip():
+            return
+        new_fs = base_fs / name.strip()
+        new_fs.mkdir(parents=True, exist_ok=True)
+        loaded_nodes.discard(sel)
+        _populate_tree_node(tree, node_fs, sel, base_fs, loaded_nodes)
+        tree.item(sel, open=True)
+        cur_label.set(_fs_path_to_game_path(new_fs, content_root))
+
+    def confirm():
+        state["dest"].set(cur_label.get())
+        win.destroy()
+
+    tree.bind("<<TreeviewOpen>>", on_open)
+    tree.bind("<<TreeviewSelect>>", on_select)
+    tree.bind("<Double-1>", lambda _e: confirm())
+
+    btns = tk.Frame(win)
+    btns.pack(fill="x", padx=10, pady=8)
+    tk.Button(btns, text="新建子目录...", command=create_subfolder).pack(side="left")
+    tk.Button(btns, text="取消", width=10, command=win.destroy).pack(side="right", padx=(6, 0))
+    tk.Button(btns, text="确定", width=12, command=confirm).pack(side="right")
+
+
+def _list_project_materials():
+    """通过 UE AssetRegistry 快速列出 /Game 下全部母材质路径, 名称含 VAT 的母材质优先置顶"""
+    ar = unreal.AssetRegistryHelpers.get_asset_registry()
+    flt = unreal.ARFilter(class_names=["Material"], package_paths=["/Game"], recursive_paths=True)
+    paths = [str(ad.package_name) for ad in ar.get_assets(flt)]
+    return sorted(
+        set(paths),
+        key=lambda p: (0 if "vat" in p.rsplit("/", 1)[-1].lower() else 1, p.lower()),
+    )
+
+
+def _build_material_tree(tree, all_mats, keyword, expand_all):
+    """按 /Game 目录层级构建母材质树, 仅包含命中关键词的分支, 返回 {node_id: material_path}"""
+    for child in tree.get_children(""):
+        tree.delete(child)
+    kw = keyword.strip().lower()
+    filtered = [p for p in all_mats if not kw or kw in p.lower()]
+    folder_nodes = {}
+    leaf_mats = {}
+    first_leaf = None
+
+    for mat_path in filtered:
+        parts = [p for p in mat_path.split("/") if p]
+        if len(parts) < 2:
+            continue
+        parent_id = ""
+        key_prefix = ""
+        for folder in parts[:-1]:
+            key_prefix = f"{key_prefix}/{folder}"
+            node_id = folder_nodes.get(key_prefix)
+            if node_id is None:
+                label = f"/{folder}" if not parent_id else folder
+                node_id = tree.insert(
+                    parent_id, "end", text=label, open=expand_all or not parent_id
+                )
+                folder_nodes[key_prefix] = node_id
+            parent_id = node_id
+        leaf_id = tree.insert(parent_id, "end", text=parts[-1], tags=("mat_file",))
+        leaf_mats[leaf_id] = mat_path
+        if first_leaf is None:
+            first_leaf = leaf_id
+
+    return leaf_mats, first_leaf
+
+
+def _pick_parent_material_popup(root, tk, ttk, state):
+    """在窗口内弹出按目录层级组织的 UE 父材质树选择器 (支持实时搜索与自适应高分屏行高)"""
+    from tkinter import font as tkfont
+
+    line_h = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+    row_h = max(28, int(line_h * 1.6))
+
+    win = tk.Toplevel(root)
+    win.title("选择 UE 父材质 (按目录层级浏览 / 支持关键词搜索)")
+    win.geometry(f"{max(680, line_h * 34)}x{max(500, line_h * 22)}")
+    win.transient(root)
+    win.grab_set()
+
+    style = ttk.Style(win)
+    style.configure("VATMat.Treeview", rowheight=row_h)
+    # 兼容 UE4.26 内置 Tcl/Tk 8.6.9: 移除 !disabled/!selected 覆盖项使 tag background 浅灰底色生效
+    for opt in ("foreground", "background"):
+        kept = [
+            e for e in style.map("Treeview", query_opt=opt) if e[:2] != ("!disabled", "!selected")
+        ]
+        style.map("VATMat.Treeview", **{opt: kept})
+
+    all_mats = _list_project_materials()
+    search_var = tk.StringVar(value="VAT")
+    cur_label = tk.StringVar(value=state["mat"].get().strip() or "请选择具体材质节点")
+
+    top = tk.Frame(win)
+    top.pack(fill="x", padx=10, pady=(8, 4))
+    tk.Label(top, text="搜索过滤:").pack(side="left")
+    ent = tk.Entry(top, textvariable=search_var)
+    ent.pack(side="left", fill="x", expand=True, padx=6)
+    tk.Button(top, text="显示全部目录", command=lambda: search_var.set("")).pack(side="right")
+
+    tk.Label(win, textvariable=cur_label, anchor="w").pack(fill="x", padx=10, pady=(0, 4))
+
+    frame = tk.Frame(win)
+    frame.pack(fill="both", expand=True, padx=10, pady=4)
+    tree = ttk.Treeview(frame, show="tree", style="VATMat.Treeview")
+    tree.tag_configure("mat_file", background="#EFEFEF")
+    ybar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+    xbar = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+    tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+    tree.grid(row=0, column=0, sticky="nsew")
+    ybar.grid(row=0, column=1, sticky="ns")
+    xbar.grid(row=1, column=0, sticky="ew")
+    frame.rowconfigure(0, weight=1)
+    frame.columnconfigure(0, weight=1)
+
+    leaf_box = {"mats": {}}
+
+    def refresh(*_args):
+        kw = search_var.get().strip()
+        mats_map, first_leaf = _build_material_tree(tree, all_mats, kw, expand_all=bool(kw))
+        leaf_box["mats"] = mats_map
+        if first_leaf is not None and kw:
+            tree.selection_set(first_leaf)
+            tree.focus(first_leaf)
+            tree.see(first_leaf)
+            cur_label.set(mats_map[first_leaf])
+
+    def on_select(_event):
+        sel = tree.focus()
+        if sel in leaf_box["mats"]:
+            cur_label.set(leaf_box["mats"][sel])
+
+    def confirm():
+        sel = tree.focus()
+        if sel in leaf_box["mats"]:
+            state["mat"].set(leaf_box["mats"][sel])
+            win.destroy()
+
+    def on_double_click(_event):
+        sel = tree.focus()
+        if sel in leaf_box["mats"]:
+            confirm()
+
+    search_var.trace_add("write", refresh)
+    tree.bind("<<TreeviewSelect>>", on_select)
+    tree.bind("<Double-1>", on_double_click)
+    refresh()
+    ent.focus_set()
+
+    btns = tk.Frame(win)
+    btns.pack(fill="x", padx=10, pady=8)
+    tk.Button(btns, text="取消", width=10, command=win.destroy).pack(side="right", padx=(6, 0))
+    tk.Button(btns, text="确定", width=12, command=confirm).pack(side="right")
+
+
+def open_import_dialog(
+    *,
+    default_dest_folder="",
+    default_parent_material="",
+    default_json_dir="",
+):
+    """唤起桌面导入窗口, 全部路径均支持图形化浏览选择并一键导入模型、贴图与可选创建材质实例
+
+    - *.vat.json 清单: 优先调用 UE 原生 C++ 文件选择框 (CAFilePickerStatics)
+    - UE 目标目录: 内置 /Game 懒加载目录树浏览器 (支持新建子目录, 规避 Windows COM 冲突)
+    - 父材质路径: 内置 AssetRegistry 可搜索材质选择器 (默认置顶 VAT 材质)
+    """
+    if unreal is None:
+        raise RuntimeError("open_import_dialog must be executed inside Unreal Engine Python")
+
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
+
+    content_root = _get_content_root()
+    cb_dest, cb_mat = _detect_editor_defaults()
+    result_box = {"report": None}
+    root = tk.Tk()
+    root.title("OpenVAT 3.0 One-Click Importer")
+    # 允许横向拉伸并由 Tk 按当前系统 DPI 自动计算窗口尺寸, 避免高分屏 (150%/200%) 裁掉右侧按钮列
+    root.resizable(True, False)
+    root.columnconfigure(1, weight=1)
+    root.lift()
+    root.focus_force()
+
+    state = {
+        "json": tk.StringVar(value=""),
+        "dest": tk.StringVar(value=default_dest_folder or cb_dest),
+        "mat": tk.StringVar(value=default_parent_material or cb_mat),
+        "create_mi": tk.BooleanVar(value=True),
+        "auto_play": tk.BooleanVar(value=False),
+        "speed": tk.StringVar(value="1.0"),
+    }
+    mat_widgets = []
+
+    def toggle_material_fields():
+        widget_state = "normal" if state["create_mi"].get() else "disabled"
+        for w in mat_widgets:
+            w.configure(state=widget_state)
+
+    def on_confirm():
+        rep = _execute_dialog_import(root, messagebox, state)
+        if rep is not None:
+            result_box["report"] = rep
+            root.destroy()
+
+    pad = {"padx": 6, "pady": 6}
+    tk.Label(root, text="*.vat.json 清单:").grid(row=0, column=0, sticky="w", **pad)
+    tk.Entry(root, textvariable=state["json"], width=38).grid(row=0, column=1, sticky="ew", **pad)
+    tk.Button(
+        root,
+        text="选择清单...",
+        command=lambda: _browse_manifest(root, filedialog, state, default_json_dir),
+    ).grid(row=0, column=2, sticky="ew", **pad)
+
+    tk.Label(root, text="UE 目标目录:").grid(row=1, column=0, sticky="w", **pad)
+    tk.Entry(root, textvariable=state["dest"], width=38).grid(row=1, column=1, sticky="ew", **pad)
+    tk.Button(
+        root,
+        text="选择目录...",
+        command=lambda: _pick_ue_folder_popup(root, tk, ttk, simpledialog, state, content_root),
+    ).grid(row=1, column=2, sticky="ew", **pad)
+
+    chk_mi = tk.Checkbutton(
+        root,
+        text="同时一键创建并绑定材质实例 (取消勾选则仅导入模型与贴图)",
+        variable=state["create_mi"],
+        command=toggle_material_fields,
+    )
+    chk_mi.grid(row=2, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+
+    tk.Label(root, text="父材质路径:").grid(row=3, column=0, sticky="w", **pad)
+    ent_mat = tk.Entry(root, textvariable=state["mat"], width=38)
+    ent_mat.grid(row=3, column=1, sticky="ew", **pad)
+    btn_mat = tk.Button(
+        root,
+        text="选择材质...",
+        command=lambda: _pick_parent_material_popup(root, tk, ttk, state),
+    )
+    btn_mat.grid(row=3, column=2, sticky="ew", **pad)
+
+    tk.Label(root, text="播放速度倍率:").grid(row=4, column=0, sticky="w", **pad)
+    ent_speed = tk.Entry(root, textvariable=state["speed"], width=12)
+    ent_speed.grid(row=4, column=1, sticky="w", **pad)
+
+    chk_auto = tk.Checkbutton(
+        root,
+        text="开启 Auto Playback 自动循环 (关闭时可在 LevelSequence K 帧 Display Frame 控速并定格末帧)",
+        variable=state["auto_play"],
+    )
+    chk_auto.grid(row=5, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+    mat_widgets.extend([ent_mat, btn_mat, ent_speed, chk_auto])
+    toggle_material_fields()
+
+    btns = tk.Frame(root)
+    btns.grid(row=6, column=0, columnspan=3, pady=12)
+    tk.Button(btns, text="开始导入", width=18, command=on_confirm).pack(side="left", padx=8)
+    tk.Button(btns, text="取消", width=10, command=root.destroy).pack(side="left", padx=8)
+
+    # 根据实际 DPI 计算所需最小宽高, 确保全部按钮列完整露出
+    root.update_idletasks()
+    req_w = root.winfo_reqwidth() + 24
+    req_h = root.winfo_reqheight() + 12
+    root.geometry(f"{req_w}x{req_h}")
+    root.minsize(req_w, req_h)
+
+    root.mainloop()
+    return result_box["report"]
+
+
+def register_ue_menu(
+    *,
+    default_dest_folder="",
+    default_parent_material="",
+    default_json_dir="",
+):
+    """向 UE4/UE5 编辑器 File 菜单注册一键导入入口 (自动 reload 脚本确保始终运行最新版本)"""
+    if unreal is None or not hasattr(unreal, "ToolMenus"):
+        raise RuntimeError("register_ue_menu requires Unreal Engine with ToolMenus")
+
+    menus = unreal.ToolMenus.get()
+    file_menu = menus.find_menu("LevelEditor.MainMenu.File")
+    if file_menu is None:
+        raise RuntimeError("LevelEditor.MainMenu.File menu not found")
+
+    if hasattr(file_menu, "remove_menu_entry"):
+        file_menu.remove_menu_entry("FileLoadAndSave", "OpenVAT3ImportEntry")
+
+    script_dir = str(Path(__file__).resolve().parent).replace("\\", "/")
+    cmd = (
+        f"import importlib, sys; "
+        f"sys.path.insert(0, {script_dir!r}) if {script_dir!r} not in sys.path else None; "
+        f"import ue_import_vat; importlib.reload(ue_import_vat); "
+        f"ue_import_vat.open_import_dialog("
+        f"default_dest_folder={default_dest_folder!r}, "
+        f"default_parent_material={default_parent_material!r}, "
+        f"default_json_dir={default_json_dir!r})"
+    )
+    entry = unreal.ToolMenuEntry(
+        name="OpenVAT3ImportEntry",
+        type=unreal.MultiBlockType.MENU_ENTRY,
+    )
+    entry.set_label("Import OpenVAT 3.0 Asset...")
+    entry.set_tool_tip(
+        "Select a *.vat.json manifest to import mesh, textures, and optionally create Material Instance"
+    )
+    entry.set_string_command(
+        unreal.ToolMenuStringCommandType.PYTHON,
+        custom_type="",
+        string=cmd,
+    )
+    file_menu.add_menu_entry("FileLoadAndSave", entry)
+    menus.refresh_all_widgets()
+    return True
+
+
+if __name__ == "__main__" and unreal is not None:
+    open_import_dialog()
