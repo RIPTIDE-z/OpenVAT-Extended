@@ -163,23 +163,27 @@ def _instrument_timings():
 
     返回 dict, 键为各阶段名称, 值为累计秒数
     """
-    from source import core, operators
+    from source import pipeline
+    from source.blender import capture, image_io, mesh_io
+    from source.core.profiles import openvat
 
     timings = {
         "geo_bake_s": 0.0,
         "capture_s": 0.0,
-        "encode_save_s": 0.0,
+        "encode_s": 0.0,
+        "image_io_s": 0.0,
         "uv_map_s": 0.0,
         "export_mesh_s": 0.0,
         "cleanup_s": 0.0,
     }
     patches = (
-        (core, "create_geo_nodes_bake", "geo_bake_s"),
-        (core, "capture_animation_buffers", "capture_s"),
-        (core, "encode_and_save_vat", "encode_save_s"),
-        (core, "create_uv_map", "uv_map_s"),
-        (core, "export_vat_model", "export_mesh_s"),
-        (operators, "_cleanup_temp_data", "cleanup_s"),
+        (capture, "create_geo_nodes_bake", "geo_bake_s"),
+        (capture, "capture_animation", "capture_s"),
+        (openvat, "encode", "encode_s"),
+        (image_io, "save_textures", "image_io_s"),
+        (mesh_io, "write_vat_uv", "uv_map_s"),
+        (mesh_io, "export_vat_model", "export_mesh_s"),
+        (pipeline, "cleanup_temp_data", "cleanup_s"),
     )
     originals = []
     for module, attr, key in patches:
@@ -268,17 +272,17 @@ def _measure_ui_redraw_ms(spec, target_obj, target_coll):
     target_coll 集合模式的目标集合, 单物体模式为 None
     返回 平均单次调用耗时 (毫秒)
     """
-    from source import utils
+    from source.blender import helpers
 
     iters = 5
     t0 = perf_counter()
     for _ in range(iters):
         if spec["target"] == "ACTIVE_OBJECT":
-            utils.get_virtual_ripped_vertex_count(target_obj)
+            helpers.get_virtual_ripped_vertex_count(target_obj)
         else:
             for child in target_coll.all_objects:
                 if child.type == "MESH":
-                    utils.get_virtual_ripped_vertex_count(child)
+                    helpers.get_virtual_ripped_vertex_count(child)
     return (perf_counter() - t0) / iters * 1000.0
 
 
@@ -340,7 +344,7 @@ def measure_once(name, spec, *, trace_memory=False):
     trace_memory 为 True 时启用 tracemalloc 采样内存峰值 (仅用于单独测内存, 默认关闭以免拖慢 Python 分配计时)
     返回 单次测量指标字典
     """
-    from source import operators
+    from source.ui import validation
 
     scene = harness.reset_scene()
     s = scene.vat_settings
@@ -364,10 +368,10 @@ def measure_once(name, spec, *, trace_memory=False):
             if scan_res != {"FINISHED"}:
                 raise RuntimeError(f"scan_attributes failed for {name}: {scan_res}")
 
-        res_info = operators.compute_vat_resolution(s, verts, spec["frames"])
-        if res_info is None:
+        uv_layout = validation.plan_settings_layout(s, verts, spec["frames"])
+        if uv_layout is None:
             raise RuntimeError(f"Resolution out of bounds for {name}")
-        expected_w, expected_h, _wraps, _pack = res_info
+        expected_w, expected_h = uv_layout.width, uv_layout.height
 
         ui_est_ms = _measure_ui_redraw_ms(spec, target_obj, target_coll)
 
@@ -406,7 +410,8 @@ def measure_once(name, spec, *, trace_memory=False):
             "ms_per_frame": total_s / spec["frames"] * 1000.0,
             "geo_bake_s": timings["geo_bake_s"],
             "capture_s": timings["capture_s"],
-            "encode_save_s": timings["encode_save_s"],
+            "encode_s": timings["encode_s"],
+            "image_io_s": timings["image_io_s"],
             "uv_map_s": timings["uv_map_s"],
             "export_mesh_s": timings["export_mesh_s"],
             "cleanup_s": timings["cleanup_s"],
@@ -432,7 +437,8 @@ def aggregate_runs(runs, py_peak_mb=None):
         "total_s",
         "geo_bake_s",
         "capture_s",
-        "encode_save_s",
+        "encode_s",
+        "image_io_s",
         "uv_map_s",
         "export_mesh_s",
         "cleanup_s",

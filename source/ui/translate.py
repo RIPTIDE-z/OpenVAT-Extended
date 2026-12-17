@@ -11,8 +11,8 @@ import bpy
 CONTEXT = "OpenVAT"
 # 3D 视图侧栏标签页名称
 SIDEBAR_CATEGORY = "OpenVAT"
-# 语言 JSON 文件所在目录
-LOCALES_DIR = Path(__file__).resolve().parent / "locales"
+# 语言 JSON 文件所在目录 (位于 source/locales)
+LOCALES_DIR = Path(__file__).resolve().parents[1] / "locales"
 
 
 def tr(message, /, **values):
@@ -22,7 +22,6 @@ def tr(message, /, **values):
     values 用于替换占位符的关键字参数
     返回 译文字符串, 无匹配译文时返回填好参数的英文原文
     """
-    # 先查词再 format, 允许中文译文按语序自由重排占位符
     translated = bpy.app.translations.pgettext_iface(message, CONTEXT)
     return translated.format(**values) if values else translated
 
@@ -34,6 +33,5 @@ def tr_report(message, /, **values):
     values 用于替换占位符的关键字参数
     返回 译文字符串, 关闭报告翻译或无译文时返回填好参数的英文原文
     """
-    # 使用 pgettext_rpt 而非 pgettext_iface, 以便用户单独关闭"翻译报告"时保留英文日志
     translated = bpy.app.translations.pgettext_rpt(message, CONTEXT)
     return translated.format(**values) if values else translated

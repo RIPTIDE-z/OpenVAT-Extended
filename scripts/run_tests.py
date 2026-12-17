@@ -23,6 +23,7 @@ TESTS = ROOT / "tests" / "blender"
 BACKGROUND_TESTS = (
     "verify_ui_poll.py",
     "verify_bake.py",
+    "verify_robustness.py",
 )
 # 单个测试超时上限 (秒)
 TIMEOUT = 600

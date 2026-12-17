@@ -47,8 +47,10 @@ uv run python scripts/run_tests.py $blender
 | 测试 | 运行方式 | 覆盖内容 |
 | --- | --- | --- |
 | `tests/unit/test_locales.py` | `pytest`，脱离 Blender | `localization` 容错加载、JSON 无重复键与占位符一致、源码 UI 文案与悬停提示覆盖率及类写法规范 |
+| `tests/unit/test_core.py` | `pytest`，脱离 Blender | 三层模块导入红线守卫、单行/多行 POT 分辨率与正倒序 UV/画布对齐、OpenVAT 协议各类模式编码精度 |
 | `tests/blender/verify_ui_poll.py` | 后台 Blender（`--factory-startup`） | `zh_HANS` 实时译文、全部算子 `poll()` 置灰状态机、未保存 `//` 拦截、自定义代理不匹配报错与异常回滚清理 |
 | `tests/blender/verify_bake.py` | 后台 Blender（`--factory-startup`） | 标准 `PACKED`、独立法线 `SEPARATE` + 动画片段、集合合并 `COLLECTION_COMBINE`、自定义浮点属性 `CUSTOM` 的真实端到端烘焙与贴图尺寸/JSON 校验 |
+| `tests/blender/verify_robustness.py` | 后台 Blender（`--factory-startup`） | 末帧起烘 `START_FRAME` 基准精度与帧号恢复、`rip_edges=True` 硬边拆点、用户孤立资产保护、非法文件名防穿越、动态拓扑报错回滚、嵌套子集合保持、带修改器自定义代理与单帧零位移边界 |
 
 ## 性能基准测速（Benchmark）
 

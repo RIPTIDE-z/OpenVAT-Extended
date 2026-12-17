@@ -14,7 +14,7 @@ import json
 import logging
 from pathlib import Path
 
-from source.localization import (
+from source.core.localization import (
     DEFAULT_CONTEXT,
     build_translations,
     format_fields,
@@ -24,17 +24,8 @@ from source.localization import (
 
 LOG = logging.getLogger(__name__)
 SOURCE = Path(__file__).resolve().parents[2] / "source"
+UI_DIR = SOURCE / "ui"
 LOCALES = SOURCE / "locales"
-# 遗留未在 UI 展示的属性名, 不强制要求出现在界面翻译表中
-LEGACY_HIDDEN_PROPS = frozenset(
-    {
-        "Use Custom Proxy",
-        "Custom Vector (RGB)",
-        "Custom Float (A)",
-        "Force 0-1 Range",
-        "Bake World Transform",
-    }
-)
 
 
 def _literal_str(node):
@@ -81,7 +72,7 @@ def _collect_call_strings(node, interface, tooltips):
     func_name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
     if func_name.endswith("Property"):
         prop_name = _literal_str(kw_map.get("name"))
-        if prop_name and prop_name not in LEGACY_HIDDEN_PROPS:
+        if prop_name:
             interface.add(prop_name)
     if func_name == "EnumProperty" and isinstance(kw_map.get("items"), ast.List):
         for elt in kw_map["items"].elts:
@@ -104,7 +95,7 @@ def _extract_ui_strings():
     violations = []
 
     for filename in ("props.py", "panels.py", "operators.py"):
-        path = SOURCE / filename
+        path = UI_DIR / filename
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):

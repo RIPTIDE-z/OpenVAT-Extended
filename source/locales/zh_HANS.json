@@ -94,6 +94,8 @@
     "Switch to Object Mode before encoding": "当前不在物体模式，请先切回物体模式后再烘焙",
     "Custom attributes mode requires Active Object target": "自定义浮点属性模式仅支持“当前活动物体”，不支持集合合并",
     "Resolution exceeds 8192x8192 multi-row limit; enable Single Row or reduce frames/vertices": "多行折行超出 8192×8192 上限，请勾选“单行排布”或减少帧数/顶点数",
+    "Mesh vertex count changed on frame {frame} ({actual} != {expected}); VAT requires constant topology": "第 {frame} 帧网格顶点数发生变化（{actual} != {expected}），VAT 要求全程拓扑顶点数恒定",
+    "Duplicate animation clip name: {name}": "存在重名动画片段：{name}（导出时后者将覆盖前者）",
     "Select a valid mesh object to scan attributes": "请先选中一个有效网格物体后再扫描属性",
     "No animation entry to remove": "当前列表为空，没有可移除的动画片段",
     "Animation end frame must not be before start frame": "该动画片段的结束帧不能小于起始帧",

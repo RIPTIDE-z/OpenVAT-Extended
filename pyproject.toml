@@ -8,6 +8,7 @@ dependencies = []
 [dependency-groups]
 dev = [
     "blender-python-stubs",
+    "numpy",
     "pytest",
     "ruff",
 ]

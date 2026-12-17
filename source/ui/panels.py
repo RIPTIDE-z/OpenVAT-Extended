@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2024 Luke Stilson
-# Copyright (C) 2026 RIPTIDEz (Modified 2026-12-17: restructured as openvat_extended)
+# Copyright (C) 2026 RIPTIDEz (Modified 2026-12-17: decoupled panels from operators via validation)
 
-"""侧栏面板与动画片段列表交互"""
+"""3D 视图侧栏面板与动画片段列表绘制 (只依赖 validation 与 translate, 不反向依赖 operators)"""
 
 import bpy
 
-from . import operators, utils
-from .translate import CONTEXT, SIDEBAR_CATEGORY, tr, tr_report
+from ..blender.helpers import get_virtual_ripped_vertex_count
+from . import validation
+from .translate import CONTEXT, SIDEBAR_CATEGORY, tr
 
 
 class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
@@ -22,15 +23,11 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
     bl_translation_context = CONTEXT
 
     def draw(self, context):
-        """绘制目标选择、帧范围、顶点编码模式与网格设置
-
-        context 当前 Blender UI 上下文
-        """
+        """绘制目标选择、帧范围、顶点编码模式与网格设置"""
         layout = self.layout
         settings = context.scene.vat_settings
         scene = context.scene
 
-        # 目标类型选择, 非活动物体模式时展开集合选择器
         grid = layout.grid_flow(
             row_major=True, columns=2, even_columns=True, even_rows=True, align=True
         )
@@ -46,7 +43,6 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
 
         layout.separator()
 
-        # 场景渲染帧范围配置, 结束帧早于起始帧时就地告警
         grid = layout.grid_flow(
             row_major=True, columns=2, even_columns=True, even_rows=True, align=True
         )
@@ -66,7 +62,6 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
         row.label(text="Vertex Data", text_ctxt=CONTEXT, icon="RNA")
         row.prop(settings, "encode_type", text="")
 
-        # 按编码模式分支: 标准模式配置变形基准/空间/法线, 自定义模式扫描并选择 RGB 属性
         if settings.encode_type == "DEFAULT":
             row = layout.row()
             row.label(text="Vertex Position", text_ctxt=CONTEXT, icon="EMPTY_ARROWS")
@@ -97,7 +92,6 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
             box.prop(settings, "custom_attr_2", text="G Channel", text_ctxt=CONTEXT)
             box.prop(settings, "custom_attr_3", text="B Channel", text_ctxt=CONTEXT)
 
-        # 导出代理网格的公共清理与拆边选项
         layout.separator()
         row = layout.row()
         row.label(text="Mesh Settings", text_ctxt=CONTEXT, icon="SETTINGS")
@@ -107,87 +101,13 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
         row.prop(settings, "rip_edges")
 
 
-class VAT_OT_AddAnimEntry(bpy.types.Operator):
-    """新增一条动画片段元数据记录"""
-
-    bl_idname = "vat.add_anim_entry"
-    bl_label = "Add Animation"
-    bl_description = "Add a new animation clip metadata entry"
-    bl_translation_context = CONTEXT
-
-    def execute(self, context):
-        """按当前场景起止帧与帧率初始化新动画条目并设为列表选中项
-
-        context 当前 Blender 上下文
-        返回 算子执行状态集合
-        """
-        scene = context.scene
-        entry = scene.vat_anim_data.add()
-        entry.name = f"Anim{len(scene.vat_anim_data)}"
-        entry.start_frame = scene.frame_start
-        entry.end_frame = max(scene.frame_start, scene.frame_end)
-        entry.framerate = max(1, int(scene.render.fps))
-        entry.looping = True
-        scene.vat_anim_index = len(scene.vat_anim_data) - 1
-        return {"FINISHED"}
-
-
-class VAT_OT_RemoveAnimEntry(bpy.types.Operator):
-    """移除当前选中的动画片段元数据记录"""
-
-    bl_idname = "vat.remove_anim_entry"
-    bl_label = "Remove Animation"
-    bl_description = "Remove the selected animation clip metadata entry"
-    bl_translation_context = CONTEXT
-
-    @classmethod
-    def poll(cls, context):
-        """列表为空或索引越界时置灰移除按钮并给出悬停提示
-
-        context 当前 Blender 上下文
-        返回 可移除为 True, 否则为 False
-        """
-        scene = getattr(context, "scene", None)
-        data = getattr(scene, "vat_anim_data", None)
-        idx = getattr(scene, "vat_anim_index", -1)
-        if not data or not (0 <= idx < len(data)):
-            cls.poll_message_set(tr("No animation entry to remove"))
-            return False
-        return True
-
-    def execute(self, context):
-        """删除当前选中动画条目并修正列表活动索引
-
-        context 当前 Blender 上下文
-        返回 算子执行状态集合
-        """
-        idx = context.scene.vat_anim_index
-        data = context.scene.vat_anim_data
-        if not data or not (0 <= idx < len(data)):
-            self.report({"WARNING"}, tr_report("No animation entry to remove"))
-            return {"CANCELLED"}
-        data.remove(idx)
-        context.scene.vat_anim_index = min(idx, len(data) - 1)
-        return {"FINISHED"}
-
-
 class VAT_UL_AnimList(bpy.types.UIList):
     """动画片段列表项绘制"""
 
     def draw_item(
         self, _context, layout, _data, item, _icon, _active_data, _active_propname, _index
     ):
-        """逐行显示动画片段名称, 关闭翻译以免用户自定义名称被错误匹配词条
-
-        _context Blender 上下文
-        layout 当前行 UI 布局
-        _data 列表所属数据块
-        item 当前行对应的 VATAnimEntry 实例
-        _icon 图标标识
-        _active_data 活动索引所属数据块
-        _active_propname 活动索引属性名
-        _index 当前行索引
-        """
+        """逐行显示动画片段名称, 关闭翻译以免用户自定义名称被错误匹配词条"""
         layout.label(text=item.name, translate=False)
 
 
@@ -203,14 +123,10 @@ class VAT_PT_AnimDataPanel(bpy.types.Panel):
     bl_translation_context = CONTEXT
 
     def draw(self, context):
-        """绘制动画列表、增删按钮及当前选中片段的详细编辑项
-
-        context 当前 Blender UI 上下文
-        """
+        """绘制动画列表、增删按钮及当前选中片段的详细编辑项"""
         layout = self.layout
         scene = context.scene
 
-        # 左侧列表展示全部片段, 右侧纵向排列新增与移除按钮
         row = layout.row()
         row.template_list(
             "VAT_UL_AnimList", "", scene, "vat_anim_data", scene, "vat_anim_index", rows=3
@@ -220,7 +136,20 @@ class VAT_PT_AnimDataPanel(bpy.types.Panel):
         col.operator("vat.add_anim_entry", icon="ADD", text="")
         col.operator("vat.remove_anim_entry", icon="REMOVE", text="")
 
-        # 选中有效条目时在下方展开其名称、帧范围、帧率与循环属性
+        # 检测重名动画片段并提前告警, 防止写入 JSON 字典时静默互相覆盖
+        seen_names = set()
+        dup_names = []
+        for clip in scene.vat_anim_data:
+            if clip.name in seen_names and clip.name not in dup_names:
+                dup_names.append(clip.name)
+            seen_names.add(clip.name)
+        for dup in dup_names:
+            layout.label(
+                text=tr("Duplicate animation clip name: {name}", name=dup),
+                translate=False,
+                icon="ERROR",
+            )
+
         if scene.vat_anim_data and 0 <= scene.vat_anim_index < len(scene.vat_anim_data):
             entry = scene.vat_anim_data[scene.vat_anim_index]
             layout.separator()
@@ -244,42 +173,33 @@ def _collect_encoding_stats(context, settings):
     settings 场景的 VATSettings 配置对象
     返回 (目标名称, 当前顶点数, 最大拆边顶点数), 无有效网格目标时返回 None
     """
-    # 性能改进: 仅当同时启用拆边与法线编码时才估算拆边上限, 避免普通重绘期白白触发修改器求值
     need_ripped = settings.vat_normal_encoding != "NONE" and settings.rip_edges
 
     if settings.encode_target == "ACTIVE_OBJECT":
-        obj = getattr(context, "active_object", None) or getattr(context, "object", None)
+        obj = validation.get_active_object(context)
         if obj is None or obj.type != "MESH" or len(obj.data.polygons) == 0:
             return None
         v_count = len(obj.data.vertices)
-        max_verts = utils.get_virtual_ripped_vertex_count(obj) if need_ripped else v_count
+        max_verts = get_virtual_ripped_vertex_count(obj) if need_ripped else v_count
         return obj.name, v_count, max_verts
 
     coll = settings.vat_collection
     if coll is None:
         return None
-    # 集合合并模式下累加集合内所有网格的顶点数与按需拆边上限
     num_vertices = 0
     max_verts = 0
     for child_obj in coll.all_objects:
         if child_obj.type == "MESH":
             v_count = len(child_obj.data.vertices)
             num_vertices += v_count
-            max_verts += (
-                utils.get_virtual_ripped_vertex_count(child_obj) if need_ripped else v_count
-            )
+            max_verts += get_virtual_ripped_vertex_count(child_obj) if need_ripped else v_count
     if num_vertices == 0:
         return None
     return coll.name, num_vertices, max_verts
 
 
 def _draw_encoding_details(layout, context, settings):
-    """绘制编码分辨率与顶点预估详情, 与算子共用分辨率计算逻辑
-
-    layout 目标面板 UI 布局
-    context 当前 Blender 上下文
-    settings 场景的 VATSettings 配置对象
-    """
+    """绘制编码分辨率与顶点预估详情, 与编码协议共用布局规划函数"""
     scene = context.scene
     stats = _collect_encoding_stats(context, settings)
     if stats is None or scene.frame_end < scene.frame_start:
@@ -288,9 +208,8 @@ def _draw_encoding_details(layout, context, settings):
     target_name, num_vertices, max_verts = stats
     num_frames = scene.frame_end - scene.frame_start + 1
 
-    # 与算子共用 compute_vat_resolution, 避免面板预估与实际烘焙分辨率不一致
-    res = operators.compute_vat_resolution(settings, num_vertices, num_frames)
-    max_res = operators.compute_vat_resolution(settings, max_verts, num_frames)
+    uv_min = validation.plan_settings_layout(settings, num_vertices, num_frames)
+    uv_max = validation.plan_settings_layout(settings, max_verts, num_frames)
 
     info_box = layout.box()
     target_icon = (
@@ -307,7 +226,6 @@ def _draw_encoding_details(layout, context, settings):
         icon="ANIM",
     )
 
-    # 开启硬边拆点且导出法线时展示区间预估, 否则展示精确顶点数与分辨率
     use_range = settings.vat_normal_encoding != "NONE" and settings.rip_edges
     if use_range:
         info_box.label(
@@ -324,13 +242,13 @@ def _draw_encoding_details(layout, context, settings):
             translate=False,
             icon="VERTEXSEL",
         )
-        if res is not None and max_res is not None:
+        if uv_min is not None and uv_max is not None:
             res_text = tr(
                 "Resolution: {width} x {height} - {max_width} x {max_height}",
-                width=res[0],
-                height=res[1],
-                max_width=max_res[0],
-                max_height=max_res[1],
+                width=uv_min.width,
+                height=uv_min.height,
+                max_width=uv_max.width,
+                max_height=uv_max.height,
             )
         else:
             res_text = None
@@ -341,10 +259,11 @@ def _draw_encoding_details(layout, context, settings):
             icon="VERTEXSEL",
         )
         res_text = (
-            tr("Resolution: {width} x {height}", width=res[0], height=res[1]) if res else None
+            tr("Resolution: {width} x {height}", width=uv_min.width, height=uv_min.height)
+            if uv_min is not None
+            else None
         )
 
-    # 多行分辨率超出 8192x8192 上限时提示用户开启单行模式或缩减规模
     if res_text is None:
         info_box.label(
             text="Resolution exceeds 8192x8192 multi-row limit; "
@@ -378,24 +297,18 @@ class OBJECT_PT_VAT_OUTPUT(bpy.types.Panel):
     bl_translation_context = CONTEXT
 
     def draw(self, context):
-        """绘制输出目录、阻塞原因提示、烘焙按钮、格式参数与编码详情
-
-        context 当前 Blender UI 上下文
-        """
+        """绘制输出目录、阻塞原因提示、烘焙按钮、格式参数与编码详情"""
         layout = self.layout
         settings = context.scene.vat_settings
 
-        # 输出目录行附带快速打开目录按钮, 目录无效时由算子 poll 自动置灰
         row = layout.row(align=True)
         row.prop(settings, "vat_output_directory", text="")
         row.operator("object.open_output_directory", text="", icon="FILE_FOLDER")
 
-        # 始终保留面板配置与主按钮; 条件不满足时就地展示原因并由 poll 自动置灰按钮
-        issue = operators.validate_encode_state(context)
+        issue = validation.validate_encode_state(context)
         if issue is not None:
-            template, params = issue
             layout.label(
-                text=tr(template, **params),
+                text=validation.format_issue(issue),
                 translate=False,
                 icon="ERROR",
             )
@@ -409,7 +322,6 @@ class OBJECT_PT_VAT_OUTPUT(bpy.types.Panel):
             icon="MOD_DATA_TRANSFER",
         )
 
-        # 导出模型开关、模型格式与贴图格式配置
         grid = layout.grid_flow(
             row_major=True, columns=2, even_columns=True, even_rows=True, align=True
         )
@@ -423,7 +335,6 @@ class OBJECT_PT_VAT_OUTPUT(bpy.types.Panel):
         grid.label(text="Image Format", text_ctxt=CONTEXT)
         grid.prop(settings, "image_format", text="")
 
-        # 单行排布与 EXR32 专属无重映射绝对值开关
         row = layout.row()
         row.prop(settings, "use_single_row")
         if settings.image_format == "EXR32":
@@ -435,19 +346,16 @@ class OBJECT_PT_VAT_OUTPUT(bpy.types.Panel):
                 text_ctxt=CONTEXT,
             )
 
-        # 折叠式编码预估详情区
         box = layout.box()
         box.prop(settings, "show_encoding_info", icon="INFO", emboss=False)
         if settings.show_encoding_info:
             _draw_encoding_details(layout, context, settings)
 
 
-# 供 __init__.py 统一注册的面板、列表与动画条目算子类
+# 供扩展入口统一注册的面板与列表类
 classes = [
     OBJECT_PT_VAT_OPTIONS,
     OBJECT_PT_VAT_OUTPUT,
-    VAT_OT_AddAnimEntry,
-    VAT_OT_RemoveAnimEntry,
     VAT_UL_AnimList,
     VAT_PT_AnimDataPanel,
 ]

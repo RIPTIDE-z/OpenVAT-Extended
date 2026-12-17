@@ -1,20 +1,20 @@
 @echo off
 rem ============================================================================
-rem  OpenVAT extension installer
+rem  OpenVAT extension installer & packager
 rem
 rem  Usage:
-rem    install.bat <blender.exe>            build, install and enable
-rem    install.bat <blender.exe> /nopause   do not wait for a key press at the end
-rem    install.bat <blender.exe> -package   only build the package, copy it to the
-rem                                         repository root and stop; nothing is installed
-rem    set BLENDER=<blender.exe>            the path can also come from BLENDER
+rem    install.bat <blender.exe>              build, install and enable
+rem    install.bat <blender.exe> /nopause     do not wait for a key press at the end
+rem    install.bat <blender.exe> -package     only build the package zip to the
+rem                                           repository root (also accepts --package / /package)
+rem    set BLENDER=<blender.exe>              the path can also come from BLENDER
 rem
 rem  Steps, all done by the given Blender so the package always goes into the
 rem  configuration of that Blender version:
 rem    1. build the package from .\source into a temporary directory
-rem    2. install it into the user_default repository and enable it
+rem    2. install it into the user_default repository and enable it (skipped in -package mode)
 rem    3. verify with scripts\install_verify.py that every file matches the
-rem       package and that the extension is enabled and registered
+rem       package and that the extension is enabled and registered (skipped in -package mode)
 rem  Blender's "extension install-file" prints errors but always exits with 0,
 rem  so step 3 is what decides success
 rem  Output is plain ASCII, which keeps it code-page independent
@@ -33,7 +33,13 @@ rem Options may come in any order; anything that is not an option is the Blender
 if "%~1"=="" goto args_done
 if /i "%~1"=="/nopause" (
   set "PAUSE_AT_END="
+) else if /i "%~1"=="-nopause" (
+  set "PAUSE_AT_END="
+) else if /i "%~1"=="--nopause" (
+  set "PAUSE_AT_END="
 ) else if /i "%~1"=="-package" (
+  set "PACKAGE_ONLY=1"
+) else if /i "%~1"=="--package" (
   set "PACKAGE_ONLY=1"
 ) else if /i "%~1"=="/package" (
   set "PACKAGE_ONLY=1"
@@ -53,7 +59,11 @@ if not exist "%BLENDER%" (
   goto finish
 )
 
-echo [1/3] Building the extension package
+if defined PACKAGE_ONLY (
+  echo [1/1] Building the extension package
+) else (
+  echo [1/3] Building the extension package
+)
 set "BUILD=%TEMP%\openvat_build_%RANDOM%%RANDOM%"
 mkdir "%BUILD%"
 "%BLENDER%" -c extension build --source-dir="%ROOT%source" --output-dir="%BUILD%"
@@ -64,7 +74,7 @@ if not defined PACKAGE (
   goto failed
 )
 
-rem Package only: keep the zip in the repository root (ignored by git) and skip install
+rem Package only: copy the zip to the repository root (ignored by git) and skip install
 if defined PACKAGE_ONLY (
   copy /y "%PACKAGE%" "%ROOT%" >nul
   if errorlevel 1 goto failed

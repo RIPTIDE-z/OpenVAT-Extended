@@ -21,7 +21,7 @@ import harness
 
 def case_translations_active():
     """中文翻译在 zh_HANS 界面与报告上下文中正常生效"""
-    from source import translate
+    from source.ui import translate
 
     view = bpy.context.preferences.view
     view.language = "zh_HANS"

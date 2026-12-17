@@ -7,7 +7,7 @@
 
 ```text
 openvat/
-├── source/          # Blender 扩展源码（blender_manifest.toml + Python 模块 + vat_node_groups.blend）
+├── source/          # Blender 扩展源码（core/ 纯领域层 + blender/ 适配层 + pipeline.py + ui/ 交互层）
 ├── scripts/         # 开发与安装校验脚本（不打包进扩展）
 ├── docs/            # 仓库文档
 ├── install.bat      # 一键打包 / 安装 / 验证脚本

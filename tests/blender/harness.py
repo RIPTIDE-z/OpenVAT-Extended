@@ -88,6 +88,12 @@ def reset_scene():
     main_scene.frame_set(1)
     if hasattr(main_scene, "vat_anim_data"):
         main_scene.vat_anim_data.clear()
+    # 将全部 vat_settings 属性复位为默认值, 避免前一个测试用例的配置串扰下一个用例
+    if hasattr(main_scene, "vat_settings"):
+        settings = main_scene.vat_settings
+        for prop in settings.bl_rna.properties:
+            if prop.identifier != "rna_type":
+                settings.property_unset(prop.identifier)
     return main_scene
 
 

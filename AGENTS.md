@@ -14,7 +14,7 @@
 
 | 目录 | 职责 | 约束 |
 | --- | --- | --- |
-| `source/` | Blender 扩展主体源码（`extension build` 打包根目录） | 包含 `blender_manifest.toml`、插件 Python 模块与 `vat_node_groups.blend`；如后续引入纯领域/编码子模块，**禁止**导入 `bpy` 或 `mathutils`，保持纯 Python 可独立运行与测试 |
+| `source/` | Blender 扩展主体源码（`extension build` 打包根目录） | 采用单向依赖分层：`source/core/`（纯 Python + `numpy` 契约、排布与可插拔协议，**严禁**导入 `bpy`/`bmesh`/`blender`/`ui`）、`source/blender/`（采集与 I/O 适配，**严禁**导入 `ui`）、`source/pipeline.py`（无头编排，**严禁**导入 `ui`）、`source/ui/`（属性、校验、算子、面板与译文） |
 | `scripts/` | 开发辅助脚本（不打包进扩展） | 存放 `install.bat` 调用的 `install_verify.py` 及独立辅助脚本 |
 | `docs/` | 仓库正式文档目录 | 按中文主题子目录组织（如 `docs/开发文档/`）；难题解决经验沉淀至 `docs/开发文档/Notice.md` |
 | `tests/` | 测试目录（按需经用户确认后启用） | `tests/unit/` 为脱离 Blender 的 `pytest` 单元测试；`tests/blender/` 为真实 Blender 后台/界面验证 |

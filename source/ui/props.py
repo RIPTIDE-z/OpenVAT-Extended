@@ -1,13 +1,32 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2024 Luke Stilson
-# Copyright (C) 2026 RIPTIDEz (Modified 2026-12-17: restructured as openvat_extended)
+# Copyright (C) 2026 RIPTIDEz (Modified 2026-12-17: moved to source/ui/props.py with self-contained enum cache)
 
-"""插件场景属性与动画片段元数据定义"""
+"""插件场景属性、动画片段元数据与自定义属性下拉缓存定义"""
 
 import bpy
 
-from . import utils
 from .translate import CONTEXT
+
+# 自定义浮点属性下拉菜单的模块级缓存, 防止 Blender 枚举回调引用临时列表引起悬空指针
+_ENUM_CACHE = {
+    "1": [("NONE", "None", "")],
+    "2": [("NONE", "None", "")],
+    "3": [("NONE", "None", "")],
+}
+
+
+def set_custom_attr_items(items):
+    """刷新三个自定义属性槽位的下拉菜单缓存
+
+    items EnumProperty 所需的 (identifier, name, description) 元组列表
+    """
+    normalized = list(items) if items else [("NONE", "None", "")]
+    if normalized[0][0] != "NONE":
+        normalized.insert(0, ("NONE", "None", ""))
+    _ENUM_CACHE["1"] = list(normalized)
+    _ENUM_CACHE["2"] = list(normalized)
+    _ENUM_CACHE["3"] = list(normalized)
 
 
 def make_dynamic_enum(idname):
@@ -18,8 +37,8 @@ def make_dynamic_enum(idname):
     """
 
     def callback(_self, _context):
-        """从全局扫描缓存读取浮点属性枚举项, 确保首项始终包含 NONE 占位"""
-        base = utils._openvat_enum_cache.get(idname, [])
+        """从模块缓存读取浮点属性枚举项, 确保首项始终包含 NONE 占位"""
+        base = _ENUM_CACHE.get(idname, [])
         if not base or base[0][0] != "NONE":
             base.insert(0, ("NONE", "None", ""))
         return base
@@ -88,13 +107,6 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # 遗留字段, 保留以兼容旧版场景文件与引用
-    vat_custom_proxy: bpy.props.BoolProperty(
-        name="Use Custom Proxy",
-        default=False,
-        translation_context=CONTEXT,
-    )
-
     # 自定义属性模式下编码到 R/G/B 通道的三个浮点顶点属性
     custom_attr_1: bpy.props.EnumProperty(
         name="Attribute 1",
@@ -138,7 +150,7 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # 静态代理网格(位移差值参考基准)的生成方式
+    # 静态代理网格 (位移差值参考基准) 的生成方式
     proxy_method: bpy.props.EnumProperty(
         name="Proxy Method (Mesh Basis)",
         description=(
@@ -169,7 +181,7 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # 烘焙结束后是否自动删除临时场景、临时代理对象与孤立数据块
+    # 烘焙结束后是否自动删除临时代理对象与孤立数据块
     vat_cleanup_enabled: bpy.props.BoolProperty(
         name="Perform Cleanup",
         description="Removes all generated data",
@@ -177,7 +189,7 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # 是否按硬边拆点以保留锐利顶点法线(注意 1.1.2 旧管线中存在顶点数失配缺陷)
+    # 是否按硬边拆点以保留锐利顶点法线
     rip_edges: bpy.props.BoolProperty(
         name="Create Normal-Safe Edges",
         description=(
@@ -198,23 +210,6 @@ class VATSettings(bpy.types.PropertyGroup):
             ("CUSTOM", "Custom Attributes (float[3])", "Choose custom attributes to encode to RGB"),
         ],
         default="DEFAULT",
-        translation_context=CONTEXT,
-    )
-
-    # 遗留字段, 由 core.py 的 setup_vat_scene 读取, 保留以避免运行期报错
-    user_attribute: bpy.props.StringProperty(
-        name="Custom Vector (RGB)",
-        default="",
-        translation_context=CONTEXT,
-    )
-    user_scalar: bpy.props.StringProperty(
-        name="Custom Float (A)",
-        default="",
-        translation_context=CONTEXT,
-    )
-    custom_remap: bpy.props.BoolProperty(
-        name="Force 0-1 Range",
-        default=True,
         translation_context=CONTEXT,
     )
 
@@ -247,13 +242,6 @@ class VATSettings(bpy.types.PropertyGroup):
             ("GLTF", "glTF Separate", "Export vat-compatible as .gltf + .bin + textures"),
         ],
         default="FBX",
-        translation_context=CONTEXT,
-    )
-
-    # 遗留字段, 保留以兼容旧场景数据
-    use_transform: bpy.props.BoolProperty(
-        name="Bake World Transform",
-        default=True,
         translation_context=CONTEXT,
     )
 
@@ -317,7 +305,7 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # 为 True 时采用单行排布(宽=顶点数, 高=帧数), 为 False 时自动 2 的幂多行折行
+    # 为 True 时采用单行排布 (宽=顶点数, 高=帧数), 为 False 时自动 2 的幂多行折行
     use_single_row: bpy.props.BoolProperty(
         name="Use Single Row",
         description="Width of VAT in pixels becomes vertex count, height of VAT becomes frame count (exact)",
@@ -325,7 +313,7 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # 仅 EXR32 生效: 开启后用合成器反归一化直接输出真实浮点位移
+    # 仅 EXR32 生效: 开启后跳过 0-1 归一化直接输出真实浮点位移
     no_remap: bpy.props.BoolProperty(
         name="No Remap",
         description="Output in full precision, outside of 0-1 range (useful for Niagara and VFX systems)",
@@ -334,5 +322,5 @@ class VATSettings(bpy.types.PropertyGroup):
     )
 
 
-# 供 __init__.py 统一注册的属性组类列表
+# 供扩展入口统一注册的属性组类列表
 classes = [VATSettings, VATAnimEntry]

@@ -32,11 +32,11 @@
 
 ## 4. 上游遗留缺陷与性能优化备忘（待下一阶段架构重构解决）
 
-1. **`rip_edges=True` 顶点数失配缺陷**：
-   - `operators.py` 在创建引用源对象的 `_ovbake` 修改器之后才对 `obj.data` 执行 `utils.rip_hard_edges(obj)`；求值网格仍保持源对象拆边前顶点数，但贴图宽度按拆边后顶点数计算，造成网格与贴图失配。当前建议先对源网格手动 `Edge Split` 再关闭此选项烘焙。
-2. **EEVEE 逐帧渲染与磁盘回读瓶颈**：
-   - `core.py` 每帧执行 `bpy.ops.render.render(write_still=True)` + 写盘 + `img.reload()` + 合成器 `AlphaOver`，120 帧 `SEPARATE` 模式需渲染写盘 240+ 次（耗时约 27 秒）。后续切至 `depsgraph + numpy` 内存直接采集写图后可压至 1 秒以内并消除半精度往返损失。
-3. **纯 Python 逐点极值统计与 UI 重绘开销**：
-   - `utils.py` 中 `get_geometry_nodes_data()` 逐点构造 Python 列表并全帧缓存在字典中；`panels.py` 展开“预估分辨率与顶点数”时每次重绘均调用 `eval_obj.to_mesh()`。改用 `foreach_get` + `numpy` 流式归约与按需缓存即可消除这两处瓶颈。
-4. **`create_uv_map` 倒序索引耦合**：
-   - `core.py` 的 `create_uv_map()` 按原始顶点索引倒序写 `VAT_UV`，仅用于匹配 `vat_node_groups.blend` 中的 `ov_calculate-position-vs`；切换到自研采集管线时须统一改为正序并确保拓扑同源。
+1. **`rip_edges=True` 顶点数失配缺陷（已修复）**：
+   - 原版在创建引用源对象的 `_ovbake` 修改器之后才对 `obj.data` 执行 BMesh 拆边，导致求值网格顶点数与贴图宽度失配。现已改在 `_ovbake` 几何节点树末端接入 `GeometryNodeSplitEdges`（按 `sharp_edge OR sharp_face` 逐帧动态拆边），使代理网格、贴图宽度与导出网格拓扑完全同步且不改动源网格。
+2. **EEVEE 逐帧渲染与磁盘回读瓶颈（已修复）**：
+   - 现已替换为单遍 `depsgraph + eval_obj.data` 零深拷贝采集与全程 `float32` 原地编码写图，6 档基准提速 **44× ~ 241×**。
+3. **纯 Python 逐点极值统计与 UI 重绘开销（已修复）**：
+   - 现已统一改为 `foreach_get` + `numpy` 向量化读取，且无修改器时 `get_virtual_ripped_vertex_count()` 直接 O(1) 读取 `len(obj.data.loops)`。
+4. **`create_uv_map` 倒序索引耦合（已通过 `UVLayout` 契约解耦）**：
+   - `source/core/contracts.py` 中的 `UVLayout.vertex_order` 显式区分 `"reversed"`（OpenVAT 原版解码节点）与 `"ascending"`（未来 UE4 VAT 3.0 等标准引擎协议），UV 写入与画布排布共享同一份契约。
