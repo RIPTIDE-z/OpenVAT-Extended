@@ -25,7 +25,7 @@
 | --- | --- | --- |
 | `Reference/` | 本地参考资产与参考分析文档 | **完全忽略**：禁止修改、删除或移动其中文件，禁止将其内文档复制到 `docs/` |
 | `analysis/` / `Analysis/` | 临时架构与代码分析目录 | 临时分析文档仅写在此处，不污染根目录与 `docs/` |
-| `tmp/` / `Temp/` | 本地临时缓存目录 | `tmp/script/` 放临时验证脚本，`tmp/output_tmp/` 放临时输出与隔离环境 |
+| `Temp/` | 本地临时脚本与缓存目录 | 所有临时脚本与临时文件**必须**统一存放在 `Temp/`（如 `Temp/script/`、`Temp/output_tmp/`），**不得**使用 `tmp/` 或散落到根目录；确认不再使用后**必须及时清理** |
 
 ## 3. 代码与架构约束
 
@@ -69,7 +69,7 @@
   ```powershell
   .\install.bat <path_to_blender> -package /nopause
   ```
-- **打包 + 安装 + 逐字节及注册校验**（建议使用 `tmp/output_tmp` 下的临时 `BLENDER_USER_*` 目录隔离本机配置）：
+- **打包 + 安装 + 逐字节及注册校验**（建议使用 `Temp/output_tmp` 下的临时 `BLENDER_USER_*` 目录隔离本机配置，验证结束后及时清理）：
   ```powershell
   .\install.bat <path_to_blender> /nopause
   ```

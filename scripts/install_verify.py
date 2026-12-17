@@ -17,12 +17,18 @@ from pathlib import Path
 import addon_utils
 import bpy
 
-# 运行时生成的缓存, 不属于扩展包的内容
+# 运行时生成的缓存目录, 不属于扩展包内容, 比对多余文件时需排除
 CACHE_PARTS = frozenset({"__pycache__"})
 
 
 def check(label, condition, detail=""):
-    """打印一项检查结果, 返回它是否通过"""
+    """打印单项校验结果并实时刷新输出缓冲
+
+    label 检查项名称
+    condition 是否通过
+    detail 失败或补充说明信息
+    返回 condition 本身, 方便调用方汇总判断
+    """
     print(
         f"[{'PASS' if condition else 'FAIL'}] {label}{f' | {detail}' if detail else ''}",
         flush=True,
@@ -31,7 +37,13 @@ def check(label, condition, detail=""):
 
 
 def _same(archive, root, name):
-    """已安装的文件与包内内容逐字节一致; 缺失或无法读取都算不一致"""
+    """判断安装目录中的单个文件是否与 zip 包内对应文件逐字节一致
+
+    archive 已打开的扩展 ZipFile 对象
+    root 扩展安装根目录 Path
+    name 包内相对路径字符串
+    返回 内容完全一致为 True, 缺失或读取失败为 False
+    """
     try:
         return (root / name).read_bytes() == archive.read(name)
     except OSError:
@@ -39,9 +51,16 @@ def _same(archive, root, name):
 
 
 def compare_files(archive, root):
-    """比较包内文件与安装目录, 返回 (缺失或内容不同的文件, 包外的多余文件)"""
+    """比对扩展包与目标安装目录的文件集合
+
+    archive 已打开的扩展 ZipFile 对象
+    root 扩展安装根目录 Path
+    返回 (缺失或内容不一致的文件列表, 安装目录中残留的包外文件列表)
+    """
+    # 过滤目录条目, 只收集包内真实文件路径
     packaged = {name for name in archive.namelist() if not name.endswith("/")}
     different = sorted(name for name in packaged if not _same(archive, root, name))
+    # 扫描安装目录并排除 __pycache__, 检测旧版本残留的孤儿文件
     installed = {
         path.relative_to(root).as_posix()
         for path in root.rglob("*")
@@ -51,13 +70,16 @@ def compare_files(archive, root):
 
 
 def main():
-    """读取包内清单, 核对安装目录与启用状态"""
+    """解析命令行传入的扩展包路径, 依次校验文件内容与扩展启用注册状态"""
+    # 取 Blender 命令行 "--" 之后的第一个脚本参数作为扩展 zip 路径
     package = Path(sys.argv[sys.argv.index("--") + 1])
     with zipfile.ZipFile(package) as archive:
         manifest = tomllib.loads(archive.read("blender_manifest.toml").decode("utf-8"))
         extension_id = manifest["id"]
         root = Path(bpy.utils.user_resource("EXTENSIONS", path=f"user_default/{extension_id}"))
         different, extra = compare_files(archive, root)
+
+    # 通过 addon_utils.check 确认扩展在当前 Blender 配置中处于已启用且已加载状态
     module = f"bl_ext.user_default.{extension_id}"
     enabled, loaded = addon_utils.check(module)
     results = [
