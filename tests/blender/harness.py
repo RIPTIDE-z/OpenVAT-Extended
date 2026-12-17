@@ -65,8 +65,11 @@ def ensure_registered():
     return source
 
 
-def reset_scene():
-    """清空场景物体、网格、集合、图像与多余场景, 恢复干净的单场景初始态"""
+def reset_scene(*, protocol=None):
+    """清空场景物体、网格、集合、图像与多余场景, 恢复干净的单场景初始态
+
+    protocol 可选协议覆写 (如 OpenVAT 回归测试显式指定 "openvat", 缺省保持插件开箱默认协议)
+    """
     # 先确保只保留一个主场景
     scenes = list(bpy.data.scenes)
     main_scene = scenes[0]
@@ -94,6 +97,8 @@ def reset_scene():
         for prop in settings.bl_rna.properties:
             if prop.identifier != "rna_type":
                 settings.property_unset(prop.identifier)
+        if protocol is not None:
+            settings.vat_protocol = protocol
     return main_scene
 
 

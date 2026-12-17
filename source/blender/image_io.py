@@ -7,12 +7,13 @@
 import bpy
 
 
-def _configure_save_scene(save_scene, raw_format, *, is_normal=False):
+def _configure_save_scene(save_scene, raw_format, *, is_normal=False, has_alpha=False):
     """配置轻量写盘场景的色彩管理与图像位深/压缩参数
 
     save_scene 临时写盘场景
     raw_format 贴图格式枚举 ("PNG8" / "PNG16" / "EXR16" / "EXR32")
     is_normal 为 True 时按独立法线图通道约定配置
+    has_alpha 为 True 时强制保留 Alpha 通道 (用于 UE VAT 3.0 压缩法线与四元数)
     """
     save_scene.display_settings.display_device = "sRGB"
     save_scene.view_settings.view_transform = "Raw"
@@ -21,22 +22,22 @@ def _configure_save_scene(save_scene, raw_format, *, is_normal=False):
 
     if raw_format == "PNG8":
         img_settings.file_format = "PNG"
-        img_settings.color_mode = "RGB"
+        img_settings.color_mode = "RGBA" if has_alpha else "RGB"
         img_settings.color_depth = "8"
         img_settings.compression = 0
     elif raw_format == "PNG16":
         img_settings.file_format = "PNG"
-        img_settings.color_mode = "RGB"
+        img_settings.color_mode = "RGBA" if has_alpha else "RGB"
         img_settings.color_depth = "16"
         img_settings.compression = 0
     elif raw_format == "EXR16":
         img_settings.file_format = "OPEN_EXR"
-        img_settings.color_mode = "RGB"
+        img_settings.color_mode = "RGBA" if has_alpha else "RGB"
         img_settings.color_depth = "16"
         img_settings.exr_codec = "ZIP"
     elif raw_format == "EXR32":
         img_settings.file_format = "OPEN_EXR"
-        img_settings.color_mode = "RGB" if is_normal else "RGBA"
+        img_settings.color_mode = "RGBA" if (has_alpha or not is_normal) else "RGB"
         img_settings.color_depth = "32"
         img_settings.exr_codec = "NONE"
 
@@ -75,7 +76,12 @@ def save_textures(textures, target_dir):
 
             output_path = str(target_dir / artifact.filename)
             tmp_img.pixels.foreach_set(artifact.pixels_rgba.ravel())
-            _configure_save_scene(save_scene, artifact.raw_format, is_normal=artifact.is_normal)
+            _configure_save_scene(
+                save_scene,
+                artifact.raw_format,
+                is_normal=artifact.is_normal,
+                has_alpha=artifact.has_alpha,
+            )
             tmp_img.save_render(output_path, scene=save_scene)
 
             if artifact.reload_for_preview:

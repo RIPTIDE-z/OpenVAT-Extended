@@ -41,7 +41,7 @@ def _load_exr(path):
 
 def case_start_frame_proxy_when_timeline_on_last_frame():
     """时间轴停在第 10 帧时以 START_FRAME 烘焙, 基准代理必须冻结在第 1 帧且结束后恢复第 10 帧"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("rob_start_frame")
     try:
@@ -73,7 +73,7 @@ def case_start_frame_proxy_when_timeline_on_last_frame():
 
 def case_rip_edges_flat_cube_and_sharp_edges():
     """开启 rip_edges=True 烘焙平直着色立方体, 拆边顶点数与贴图宽度一致且不修改源网格"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("rob_rip_edges")
     try:
@@ -119,7 +119,7 @@ def case_rip_edges_flat_cube_and_sharp_edges():
 
 def case_orphan_user_assets_preserved():
     """烘焙成功与失败清理均不得误删用户场景中的 0 引用孤立数据块, 且不泄漏插件临时数据"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("rob_orphans")
     try:
@@ -161,7 +161,7 @@ def case_orphan_user_assets_preserved():
 
 def case_unsafe_object_name_sanitized():
     """含路径穿越与 Windows 非法字符的物体名被安全清洗, 输出严格落在指定目录内"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("rob_unsafe_name")
     try:
@@ -188,7 +188,7 @@ def case_unsafe_object_name_sanitized():
 
 def case_dynamic_topology_fails_cleanly():
     """动画期间顶点数发生动态变化时抛出明确异常并完整回滚, 无临时数据残留"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("rob_dyn_topo")
     try:
@@ -223,7 +223,7 @@ def case_dynamic_topology_fails_cleanly():
 
 def case_nested_collection_hierarchy_preserved():
     """目标集合位于嵌套子层级时, 烘焙不得将其重复链接到场景根集合下"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("rob_nested_coll")
     try:
@@ -254,7 +254,7 @@ def case_nested_collection_hierarchy_preserved():
 
 def case_custom_proxy_with_modifier():
     """目标物体与自定义代理均带修改器时, 按求值后顶点数正确配对烘焙"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("rob_mod_proxy")
     try:
@@ -281,6 +281,7 @@ def case_custom_proxy_with_modifier():
         s.vat_transform = "RELATIVE"
         s.vat_normal_encoding = "NONE"
         s.image_format = "EXR16"
+        s.use_single_row = True
         s.export_mesh = False
 
         res = bpy.ops.object.calculate_vat_resolution()
@@ -293,7 +294,7 @@ def case_custom_proxy_with_modifier():
 
 def case_single_frame_static_and_source_data_intact():
     """单帧零位移静止网格不产生 NaN, 重复烘焙不泄漏, 且 clean_mesh 不破坏源模型数据"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("rob_static_clean")
     try:

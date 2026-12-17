@@ -28,9 +28,11 @@ def calculate_pot_resolution(num_vertices, num_frames, *, packed=False):
         num_wraps = math.ceil(num_vertices / width)
         raw_height = num_frames * num_wraps * height_factor
         height = 1 if raw_height <= 1 else 2 ** math.ceil(math.log2(raw_height))
+        # 对小顶点数/短帧数网格将高度向上补齐至 width/2, 防止因 2:1 长宽比过滤误报超限
+        height = max(height, width // 2)
 
-        # 过滤长宽比大于 2:1 的狭长纹理, 避免游戏引擎纹理流送或硬件尺寸受限
-        if abs(math.log2(width) - math.log2(height)) <= 1:
+        # 过滤超出 8192 上限或长宽比大于 2:1 的狭长纹理, 避免游戏引擎纹理流送受限
+        if height <= 8192 and abs(math.log2(width) - math.log2(height)) <= 1:
             area = width * height
             if area < best_area:
                 best = (width, height, num_wraps)
@@ -47,6 +49,7 @@ def plan_uv_layout(
     use_single_row=True,
     packed=False,
     vertex_order="reversed",
+    row_layout="wrap_major",
 ):
     """按单行或 2 的幂多行策略规划贴图与 UV 布局契约
 
@@ -55,6 +58,7 @@ def plan_uv_layout(
     use_single_row 为 True 时贴图宽等于顶点数, 为 False 时自动 2 的幂多行折行
     packed 是否在单张贴图上下半区打包位置与法线
     vertex_order 顶点槽位顺序 ("reversed" 或 "ascending")
+    row_layout 多行排布方式 ("wrap_major" 为 OpenVAT 连续折行块, "frame_major" 为 Houdini VAT 3.0 帧交错行)
     返回 UVLayout 实例, 超出多行上限时返回 None
     """
     if use_single_row:
@@ -65,6 +69,7 @@ def plan_uv_layout(
             num_frames=num_frames,
             num_wraps=1,
             vertex_order=vertex_order,
+            row_layout=row_layout,
         )
 
     pot = calculate_pot_resolution(num_vertices, num_frames, packed=packed)
@@ -77,6 +82,7 @@ def plan_uv_layout(
         num_frames=num_frames,
         num_wraps=num_wraps,
         vertex_order=vertex_order,
+        row_layout=row_layout,
     )
 
 
@@ -88,25 +94,74 @@ def compute_loop_uvs(loop_vertex_indices, num_verts, uv_layout):
     uv_layout UVLayout 布局契约
     返回 shape=(L * 2,) 的 float32 扁平 UV 数组 [u0, v0, u1, v1, ...]
     """
-    # 与 scatter_frames_to_canvas 共享同一份 vertex_order 约定, 杜绝 UV 与贴图列序错位
+    # 与贴图写入共享同一份 vertex_order 与 row_layout 约定, 杜绝 UV 与像素行列错位
     if uv_layout.vertex_order == "reversed":
         slots = (num_verts - 1) - loop_vertex_indices
     else:
         slots = loop_vertex_indices
 
-    inv_w = np.float32(1.0 / uv_layout.width)
-    inv_h = np.float32(1.0 / uv_layout.height)
-    uv_x = (slots % uv_layout.width).astype(np.float32) * inv_w + inv_w * np.float32(0.5)
-    uv_y = (
-        np.float32(1.0)
-        - ((slots // uv_layout.width) * uv_layout.num_frames).astype(np.float32) * inv_h
-        - inv_h * np.float32(0.5)
-    )
+    if uv_layout.row_layout == "frame_major":
+        # Houdini VAT 3.0 SBD 规范: UV1 归一化到有效活动区 [0, 1], 再由 UE 着色器乘以 (U_pad, V_pad)
+        active_w = min(uv_layout.width, num_verts)
+        active_h = uv_layout.num_frames * uv_layout.num_wraps
+        inv_aw = np.float32(1.0 / active_w)
+        inv_ah = np.float32(1.0 / active_h)
+        uv_x = (slots % active_w).astype(np.float32) * inv_aw + inv_aw * np.float32(0.5)
+        uv_y = (
+            np.float32(1.0)
+            - (slots // active_w).astype(np.float32) * inv_ah
+            - inv_ah * np.float32(0.5)
+        )
+    else:
+        inv_w = np.float32(1.0 / uv_layout.width)
+        inv_h = np.float32(1.0 / uv_layout.height)
+        uv_x = (slots % uv_layout.width).astype(np.float32) * inv_w + inv_w * np.float32(0.5)
+        uv_y = (
+            np.float32(1.0)
+            - ((slots // uv_layout.width) * uv_layout.num_frames).astype(np.float32) * inv_h
+            - inv_h * np.float32(0.5)
+        )
 
     uv_flat = np.empty(loop_vertex_indices.shape[0] * 2, dtype=np.float32)
     uv_flat[0::2] = uv_x
     uv_flat[1::2] = uv_y
     return uv_flat
+
+
+def scatter_frames_interleaved(canvas, data, uv_layout, channel_slice):
+    """按 Houdini VAT 3.0 帧交错行序 (y_ue = f * num_wraps + wrap) 一次性写入 (H, W, 4) 画布
+
+    canvas 目标 shape=(H, W, 4) 的 float32 画布 (原地写入)
+    data shape=(F, V, C) 或 (F, V) 的帧数据数组
+    uv_layout UVLayout 布局契约 (row_layout == "frame_major")
+    channel_slice 目标画布通道切片 (如 slice(0, 3)、3 或 slice(0, 4))
+    """
+    num_frames, num_verts = data.shape[0], data.shape[1]
+    active_w = min(uv_layout.width, num_verts)
+    num_wraps = uv_layout.num_wraps
+    active_h = num_frames * num_wraps
+    padded_v = num_wraps * active_w
+
+    ordered = data[:, ::-1] if uv_layout.vertex_order == "reversed" else data
+    if ordered.ndim == 2:
+        if padded_v > num_verts:
+            buf = np.zeros((num_frames, padded_v), dtype=np.float32)
+            buf[:, :num_verts] = ordered
+        else:
+            buf = ordered
+        block = buf.reshape((active_h, active_w))
+    else:
+        channels = ordered.shape[2]
+        if padded_v > num_verts:
+            buf = np.zeros((num_frames, padded_v, channels), dtype=np.float32)
+            buf[:, :num_verts, :] = ordered
+        else:
+            buf = ordered
+        block = buf.reshape((active_h, active_w, channels))
+
+    # Blender 图像数组第 0 行在底边, 因此将 UE 顶行 y_ue=0 反转写入 Blender 顶行 H-1
+    y_start = uv_layout.height - active_h
+    canvas[y_start : uv_layout.height, :active_w, channel_slice] = block[::-1]
 
 
 def scatter_frames_to_canvas(canvas, data_fvc, uv_layout, y_base):

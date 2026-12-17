@@ -4,6 +4,7 @@
 
 """Blender 网格 UV 写入、预览对象装配与静态模型导出 (消费 UVLayout/EncodedVAT 契约, 不依赖 ui/)"""
 
+import bmesh
 import bpy
 import numpy as np
 
@@ -12,26 +13,74 @@ from .capture import PREVIEW_COLLECTION
 from .helpers import apply_modifier, clean_mesh_data, set_modifier_input
 
 
-def write_vat_uv(obj, uv_layout):
+def write_vat_uv(obj, uv_layout, *, target_channel=None):
     """按 UVLayout 契约在 Object Mode 下向量化写入名为 VAT_UV 的像素中心 UV 层
 
     obj 目标代理网格物体
     uv_layout UVLayout 布局契约 (与贴图编码共享 vertex_order)
+    target_channel 可选固定槽位索引 (如 UE VAT 3.0 要求固定写入 UV1)
     """
     mesh = obj.data
     num_verts = len(mesh.vertices)
     num_loops = len(mesh.loops)
 
-    uv_layer = mesh.uv_layers.new(name="VAT_UV")
-    if num_verts == 0 or num_loops == 0:
-        mesh.uv_layers.active_index = len(mesh.uv_layers) - 1
-        return
+    # 若协议要求固定槽位 (如 UE 的 UV1), 确保 UV0 存在并把 VAT_UV 精准放到目标槽位
+    extra_layers = []
+    if target_channel == 1:
+        if len(mesh.uv_layers) == 0:
+            mesh.uv_layers.new(name="UVMap")
+        elif len(mesh.uv_layers) > 1:
+            # 暂存 1 号及之后的原有 UV 层, 让 VAT_UV 占据 UV1 后再把它们依次顺延挂回
+            for layer in list(mesh.uv_layers)[1:]:
+                buf = np.empty(num_loops * 2, dtype=np.float32)
+                layer.data.foreach_get("uv", buf)
+                extra_layers.append((layer.name, buf))
+            while len(mesh.uv_layers) > 1:
+                mesh.uv_layers.remove(mesh.uv_layers[-1])
 
-    loop_verts = np.empty(num_loops, dtype=np.int32)
-    mesh.loops.foreach_get("vertex_index", loop_verts)
-    uv_flat = compute_loop_uvs(loop_verts, num_verts, uv_layout)
-    uv_layer.data.foreach_set("uv", uv_flat)
-    mesh.uv_layers.active_index = len(mesh.uv_layers) - 1
+    uv_layer = mesh.uv_layers.new(name="VAT_UV")
+    if num_verts > 0 and num_loops > 0:
+        loop_verts = np.empty(num_loops, dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", loop_verts)
+        uv_flat = compute_loop_uvs(loop_verts, num_verts, uv_layout)
+        uv_layer.data.foreach_set("uv", uv_flat)
+
+    for layer_name, buf in extra_layers:
+        restored = mesh.uv_layers.new(name=layer_name)
+        if num_loops > 0:
+            restored.data.foreach_set("uv", buf)
+
+    vat_idx = mesh.uv_layers.find("VAT_UV")
+    mesh.uv_layers.active_index = vat_idx if vat_idx >= 0 else len(mesh.uv_layers) - 1
+
+
+def append_bounds_triangles(obj, bounds_triangles):
+    """在静态代理网格末尾追加两个极小角点三角形, 承载 UE VAT 3.0 嵌入式 LocalObjectBounds
+
+    两个三角形的 VAT_UV 均设为 Blender (0.0, 0.0), 经 FBX 翻转后在 UE 中成为 UV1.y = 1.0 >= 0.9,
+    会被 MF_VAT_SoftBodyDeformation 自动塌缩至原点隐藏
+
+    obj 目标代理网格物体 (须已写入 VAT_UV)
+    bounds_triangles 包含 min_tri_bl 与 max_tri_bl 两组三顶点 Blender 坐标的字典
+    """
+    mesh = obj.data
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        vat_uv_layer = bm.loops.layers.uv.get("VAT_UV")
+        for key in ("min_tri_bl", "max_tri_bl"):
+            tri_pts = bounds_triangles.get(key)
+            if not tri_pts or len(tri_pts) != 3:
+                continue
+            verts = [bm.verts.new(pt) for pt in tri_pts]
+            face = bm.faces.new(verts)
+            if vat_uv_layer is not None:
+                for loop in face.loops:
+                    loop[vat_uv_layer].uv = (0.0, 0.0)
+        bm.to_mesh(mesh)
+        mesh.update()
+    finally:
+        bm.free()
 
 
 def export_vat_model(
@@ -137,7 +186,12 @@ def finalize_preview_and_export(
     for modifier in vat_obj.modifiers[:]:
         apply_modifier(vat_obj, modifier)
 
-    write_vat_uv(vat_obj, encoded.uv_layout)
+    target_uv_channel = 1 if config.protocol == "ue_vat3_sbd" else None
+    write_vat_uv(vat_obj, encoded.uv_layout, target_channel=target_uv_channel)
+
+    bounds_triangles = encoded.extra.get("bounds_triangles")
+    if bounds_triangles:
+        append_bounds_triangles(vat_obj, bounds_triangles)
 
     # 按编码协议标志用数据 API 挂载 ov_vat-decoder-vs 预览解码器, 避免依赖隐式算子上下文
     if encoded.enable_blender_preview and preview_image is not None:

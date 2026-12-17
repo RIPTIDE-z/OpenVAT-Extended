@@ -76,6 +76,8 @@ class BakeConfig:
     mesh_format: str = "FBX"
     export_mesh: bool = True
     clean_mesh: bool = True
+    unit_scale: float = 100.0
+    embed_bounds_geo: bool = True
     custom_attrs: tuple[str, str, str] = ("NONE", "NONE", "NONE")
     animations: tuple[AnimClip, ...] = ()
 
@@ -102,6 +104,7 @@ class UVLayout:
     num_frames: int
     num_wraps: int
     vertex_order: VertexOrder = "reversed"
+    row_layout: Literal["wrap_major", "frame_major"] = "wrap_major"
 
 
 @dataclass
@@ -114,6 +117,8 @@ class CapturedAnimation:
     frame_end: int
     deltas: np.ndarray | None = None
     normals: np.ndarray | None = None
+    tangents: np.ndarray | None = None
+    rest_positions: np.ndarray | None = None
     custom_values: np.ndarray | None = None
     custom_attrs: tuple[str, str, str] = ("NONE", "NONE", "NONE")
 
@@ -126,6 +131,7 @@ class TextureArtifact:
     pixels_rgba: np.ndarray
     raw_format: str
     is_normal: bool = False
+    has_alpha: bool = False
     reload_for_preview: bool = False
 
 

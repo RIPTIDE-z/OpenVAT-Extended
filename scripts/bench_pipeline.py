@@ -293,6 +293,7 @@ def warmup():
     out_dir = harness.make_temp_dir("bench_warmup")
     try:
         harness.create_animated_grid("WarmupGrid", cuts=2, frames=2)
+        s.vat_protocol = "openvat"
         s.vat_output_directory = str(out_dir)
         s.encode_target = "ACTIVE_OBJECT"
         s.encode_type = "DEFAULT"
@@ -353,6 +354,7 @@ def measure_once(name, spec, *, trace_memory=False):
         base_name = f"Bench_{name}"
         target_obj, target_coll, verts = _setup_bench_target(base_name, spec, s)
 
+        s.vat_protocol = "openvat"
         s.vat_output_directory = str(out_dir)
         s.encode_type = spec["mode"]
         s.proxy_method = "START_FRAME"

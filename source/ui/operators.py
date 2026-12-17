@@ -56,15 +56,17 @@ def _build_bake_config(scene, output_dir, output_name):
         frame_start=scene.frame_start,
         frame_end=scene.frame_end,
         fps=max(1, int(scene.render.fps)),
-        protocol="openvat",
-        encode_type=settings.encode_type,
-        normal_mode=settings.vat_normal_encoding,
+        protocol=settings.vat_protocol,
+        encode_type=validation.effective_encode_type(settings),
+        normal_mode=validation.effective_normal_mode(settings),
         image_format=settings.image_format,
         no_remap=settings.no_remap,
         use_single_row=settings.use_single_row,
         mesh_format=settings.mesh_format,
         export_mesh=settings.export_mesh,
         clean_mesh=settings.clean_mesh,
+        unit_scale=settings.ue_unit_scale,
+        embed_bounds_geo=settings.ue_embed_bounds_geo,
         custom_attrs=(settings.custom_attr_1, settings.custom_attr_2, settings.custom_attr_3),
         animations=clips,
     )
@@ -152,7 +154,8 @@ class OBJECT_OT_CalculateVATResolution(bpy.types.Operator):
             self.report({"ERROR"}, tr_report(error))
             return {"CANCELLED"}
 
-        if settings.encode_type == "CUSTOM":
+        enc_type = validation.effective_encode_type(settings)
+        if enc_type == "CUSTOM":
             missing = self._validate_custom_attributes_runtime(context, settings)
             if missing:
                 self.report(
@@ -164,15 +167,13 @@ class OBJECT_OT_CalculateVATResolution(bpy.types.Operator):
                 )
                 return {"CANCELLED"}
 
-        collection_mode = (
-            settings.encode_type != "CUSTOM" and settings.encode_target == "COLLECTION_COMBINE"
-        )
+        collection_mode = enc_type != "CUSTOM" and settings.encode_target == "COLLECTION_COMBINE"
         source_obj = None if collection_mode else validation.get_active_object(context)
         collection_name = settings.vat_collection.name if collection_mode else ""
         output_name = collection_name if collection_mode else source_obj.name
 
         custom_proxy_obj = None
-        if settings.encode_type == "DEFAULT" and settings.proxy_method == "SELECTED_OBJECT":
+        if enc_type == "DEFAULT" and settings.proxy_method == "SELECTED_OBJECT":
             custom_proxy_obj = next(
                 (item for item in context.selected_objects if item != source_obj),
                 None,

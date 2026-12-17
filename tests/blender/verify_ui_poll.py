@@ -76,7 +76,8 @@ def case_poll_state_machine():
         bpy.ops.object.mode_set(mode="OBJECT")
         harness.check("切回物体模式恢复启用", bpy.ops.object.calculate_vat_resolution.poll())
 
-        # CUSTOM 模式不支持 COLLECTION_COMBINE 且属性全 NONE 时禁用
+        # OpenVAT CUSTOM 模式不支持 COLLECTION_COMBINE 且属性全 NONE 时禁用
+        s.vat_protocol = "openvat"
         s.encode_type = "CUSTOM"
         s.encode_target = "COLLECTION_COMBINE"
         harness.check("自定义模式+集合合并禁用", not bpy.ops.object.calculate_vat_resolution.poll())

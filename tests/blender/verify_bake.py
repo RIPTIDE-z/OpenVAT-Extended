@@ -41,7 +41,7 @@ def _verify_image_size(filepath, expected_w, expected_h, label):
 
 def case_standard_packed_bake():
     """标准模式 (PACKED + EXR16 + FBX + 世界空间) 完整烘焙与产物校验"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("verify_bake_packed")
     try:
@@ -109,7 +109,7 @@ def case_exr32_no_remap_and_pot_packed():
     """校验 EXR32 无重映射真实浮点输出以及多行 POT 折行下 PACKED 位置与法线像素精确度"""
     import numpy as np
 
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("verify_bake_exr32")
     try:
@@ -145,7 +145,7 @@ def case_exr32_no_remap_and_pot_packed():
             bpy.data.images.remove(img)
 
         # 2) 多行 POT 折行 + PACKED 模式像素坐标与法线精确还原
-        scene = harness.reset_scene()
+        scene = harness.reset_scene(protocol="openvat")
         s = scene.vat_settings
         obj2 = harness.create_animated_grid("PotGrid", cuts=15, frames=10)
         n_verts = len(obj2.data.vertices)
@@ -216,7 +216,7 @@ def case_exr32_no_remap_and_pot_packed():
 
 def case_separate_normals_and_anim_clips():
     """独立法线模式 (SEPARATE + 动画片段元数据) 双图输出与 JSON 动画条目校验"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("verify_bake_separate")
     try:
@@ -261,7 +261,7 @@ def case_separate_normals_and_anim_clips():
 
 def case_collection_combine_bake():
     """集合合并模式 (COLLECTION_COMBINE) 将多个网格合并后正确输出贴图"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("verify_bake_coll")
     try:
@@ -295,7 +295,7 @@ def case_collection_combine_bake():
 
 def case_custom_float_attributes_bake():
     """自定义浮点属性模式 (CUSTOM) 扫描并成功编码属性到贴图与 JSON"""
-    scene = harness.reset_scene()
+    scene = harness.reset_scene(protocol="openvat")
     s = scene.vat_settings
     out_dir = harness.make_temp_dir("verify_bake_custom")
     try:

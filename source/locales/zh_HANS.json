@@ -5,6 +5,15 @@
     "OpenVAT Encoding": "烘焙参数",
     "OpenVAT Output": "导出与执行",
     "Animation Data": "动画片段",
+    "Protocol": "编码协议",
+    "OpenVAT (Standard)": "OpenVAT（通用标准）",
+    "UE4/UE5 VAT 3.0 (Soft Body)": "UE4/UE5 VAT 3.0（软体/形变）",
+    "UE Normal Mode": "UE 法线模式",
+    "Compressed Alpha (1 Texture)": "压缩法线写入 Alpha（单张贴图）",
+    "Quaternion Rotation Map (2 Textures)": "四元数旋转贴图（双张贴图）",
+    "UE VAT 3.0 Settings": "UE VAT 3.0 参数",
+    "UE Unit Scale": "UE 单位缩放",
+    "Embed Bounds Geometry": "网格内嵌 Bounds 三角形",
     "Target": "烘焙对象",
     "Target Collection": "目标集合",
     "Frame Range": "烘焙帧范围",
@@ -159,6 +168,14 @@
     "Global start frame of this animation clip": "该动画片段在场景时间轴上的全局起始帧号",
     "Global end frame of this animation clip": "该动画片段在场景时间轴上的全局结束帧号",
     "Playback framerate metadata for this animation clip": "写入 JSON 元数据的建议播放帧率（FPS）",
-    "Whether this animation clip loops during playback": "标记该动画片段在引擎播放时是否循环"
+    "Whether this animation clip loops during playback": "标记该动画片段在引擎播放时是否循环",
+    "Select target VAT encoding protocol and coordinate convention": "选择目标引擎的 VAT 编码协议与坐标系规范（通用 OpenVAT 或 UE4/UE5 Houdini VAT 3.0）",
+    "Universal OpenVAT format with Blender preview decoder and remap_info.json": "OpenVAT 通用协议，生成 remap_info.json 并支持在 Blender 视口内实时解码预览",
+    "SideFX Houdini VAT 3.0 Soft Body Deformation format for UE4/UE5 MF_VAT_SoftBodyDeformation": "对齐 UE4/UE5 官方 MF_VAT_SoftBodyDeformation 材质函数的 Houdini VAT 3.0 SBD 协议，输出 *.vat.json 清单",
+    "Choose how normals or TBN rotations are encoded for UE4/UE5 VAT 3.0": "选择 UE VAT 3.0 的法线存储模式：单张贴图压缩法线或双张贴图绝对 TBN 四元数",
+    "Pack 10-bit Lambert normals into Position.A for single-texture UE VAT 3.0 playback": "将全域防 NaN 的 10-bit Lambert 法线写入位置贴图 Alpha 通道（仅需 1 张 RGBA 贴图）",
+    "Export separate *_rot RGBA quaternion texture supporting surface normal maps": "额外导出独立的 *_rot 四元数贴图，完整保留 TBN 旋转并支持叠加表面法线贴图",
+    "Scale multiplier from Blender meters to Unreal Engine centimeters (default 100.0)": "Blender 米制到 Unreal 厘米制的位移缩放倍率（默认 100.0）",
+    "Append 2 hidden corner triangles carrying LocalObjectBounds metadata (no Legacy parameters required)": "向静态网格末尾写入 2 个在 UE 中自动隐藏的角点三角形，使模型自带 Bounds 元数据而无需开启 Legacy 标量参数"
   }
 }

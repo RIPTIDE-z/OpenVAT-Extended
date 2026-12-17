@@ -265,6 +265,43 @@ def _capture_custom_buffers(context, bake_obj, config, num_verts):
     )
 
 
+def _compute_frame_tangents(eval_mesh, coords, num_verts):
+    """计算当前求值网格的逐顶点切线向量, 优先使用 UV0 MikkTSpace 切线, 含多边形或无 UV 时回退到边向量
+
+    eval_mesh 当前帧已求值的 Blender Mesh
+    coords shape=(V, 3) 的当前帧顶点坐标
+    num_verts 顶点数
+    返回 shape=(V, 3) 的 float32 切线数组
+    """
+    num_loops = len(eval_mesh.loops)
+    if len(eval_mesh.uv_layers) > 0 and num_loops > 0:
+        try:
+            eval_mesh.calc_tangents()
+            loop_verts = np.empty(num_loops, dtype=np.int32)
+            loop_tangents = np.empty(num_loops * 3, dtype=np.float32)
+            eval_mesh.loops.foreach_get("vertex_index", loop_verts)
+            eval_mesh.loops.foreach_get("tangent", loop_tangents)
+            eval_mesh.free_tangents()
+            vert_tangents = np.zeros((num_verts, 3), dtype=np.float32)
+            np.add.at(vert_tangents, loop_verts, loop_tangents.reshape((num_loops, 3)))
+            return vert_tangents
+        except RuntimeError:
+            # 网格包含 5 边以上 N-gon 时 calc_tangents 会抛错, 自动回退到首条关联边向量
+            pass
+
+    num_edges = len(eval_mesh.edges)
+    vert_tangents = np.zeros((num_verts, 3), dtype=np.float32)
+    if num_edges > 0:
+        edge_verts = np.empty(num_edges * 2, dtype=np.int32)
+        eval_mesh.edges.foreach_get("vertices", edge_verts)
+        ev = edge_verts.reshape((num_edges, 2))
+        edge_dirs = coords[ev[:, 1]] - coords[ev[:, 0]]
+        # 每个顶点取最后一条关联边方向 (纯拓扑确定, 随刚体碎片逐帧同步旋转)
+        vert_tangents[ev[:, 0]] = edge_dirs
+        vert_tangents[ev[:, 1]] = edge_dirs
+    return vert_tangents
+
+
 def capture_animation(context, bake_obj, proxy_obj, config, *, pos_proxy=None):
     """单遍遍历帧区间, 通过 depsgraph + eval_obj.data 零深拷贝直读全帧原始浮点缓冲
 
@@ -283,10 +320,12 @@ def capture_animation(context, bake_obj, proxy_obj, config, *, pos_proxy=None):
         return _capture_custom_buffers(context, bake_obj, config, num_verts)
 
     need_normals = config.normal_mode != "NONE"
+    need_tangents = config.protocol == "ue_vat3_sbd" and config.normal_mode == "QUATERNION"
     if pos_proxy is None:
         pos_proxy = read_proxy_positions(context, proxy_obj)
     delta_buf = np.empty((num_frames, num_verts, 3), dtype=np.float32)
     nrm_buf = np.empty((num_frames, num_verts, 3), dtype=np.float32) if need_normals else None
+    tan_buf = np.empty((num_frames, num_verts, 3), dtype=np.float32) if need_tangents else None
 
     for f_idx, frame in enumerate(range(config.frame_start, config.frame_end + 1)):
         scene.frame_set(frame)
@@ -298,6 +337,8 @@ def capture_animation(context, bake_obj, proxy_obj, config, *, pos_proxy=None):
             if actual_verts != num_verts:
                 raise TopologyChangedError(frame, actual_verts, num_verts)
             eval_mesh.vertices.foreach_get("co", delta_buf[f_idx].ravel())
+            if need_tangents:
+                tan_buf[f_idx] = _compute_frame_tangents(eval_mesh, delta_buf[f_idx], num_verts)
             delta_buf[f_idx] -= pos_proxy
             if need_normals:
                 eval_mesh.vertices.foreach_get("normal", nrm_buf[f_idx].ravel())
@@ -312,4 +353,6 @@ def capture_animation(context, bake_obj, proxy_obj, config, *, pos_proxy=None):
         frame_end=config.frame_end,
         deltas=delta_buf,
         normals=nrm_buf,
+        tangents=tan_buf,
+        rest_positions=pos_proxy,
     )

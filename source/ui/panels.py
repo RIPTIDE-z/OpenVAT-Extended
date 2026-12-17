@@ -27,6 +27,13 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.vat_settings
         scene = context.scene
+        ue_mode = validation.is_ue_vat3(settings)
+
+        grid = layout.grid_flow(
+            row_major=True, columns=2, even_columns=True, even_rows=True, align=True
+        )
+        grid.label(text="Protocol", text_ctxt=CONTEXT, icon="EXPORT")
+        grid.prop(settings, "vat_protocol", text="")
 
         grid = layout.grid_flow(
             row_major=True, columns=2, even_columns=True, even_rows=True, align=True
@@ -58,11 +65,12 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
             )
 
         layout.separator()
-        row = layout.row()
-        row.label(text="Vertex Data", text_ctxt=CONTEXT, icon="RNA")
-        row.prop(settings, "encode_type", text="")
+        if not ue_mode:
+            row = layout.row()
+            row.label(text="Vertex Data", text_ctxt=CONTEXT, icon="RNA")
+            row.prop(settings, "encode_type", text="")
 
-        if settings.encode_type == "DEFAULT":
+        if ue_mode or settings.encode_type == "DEFAULT":
             row = layout.row()
             row.label(text="Vertex Position", text_ctxt=CONTEXT, icon="EMPTY_ARROWS")
             grid = layout.grid_flow(
@@ -79,7 +87,14 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
             row = layout.row()
             row.label(text="Vertex Normals", text_ctxt=CONTEXT, icon="NORMALS_VERTEX")
             row = layout.row()
-            row.prop(settings, "vat_normal_encoding", text="")
+            if ue_mode:
+                row.prop(settings, "ue_normal_mode", text="")
+                box = layout.box()
+                box.label(text="UE VAT 3.0 Settings", text_ctxt=CONTEXT, icon="PREFERENCES")
+                box.prop(settings, "ue_unit_scale")
+                box.prop(settings, "ue_embed_bounds_geo")
+            else:
+                row.prop(settings, "vat_normal_encoding", text="")
         else:
             box = layout.box()
             box.operator(
@@ -173,7 +188,7 @@ def _collect_encoding_stats(context, settings):
     settings 场景的 VATSettings 配置对象
     返回 (目标名称, 当前顶点数, 最大拆边顶点数), 无有效网格目标时返回 None
     """
-    need_ripped = settings.vat_normal_encoding != "NONE" and settings.rip_edges
+    need_ripped = validation.effective_normal_mode(settings) != "NONE" and settings.rip_edges
 
     if settings.encode_target == "ACTIVE_OBJECT":
         obj = validation.get_active_object(context)
@@ -226,7 +241,7 @@ def _draw_encoding_details(layout, context, settings):
         icon="ANIM",
     )
 
-    use_range = settings.vat_normal_encoding != "NONE" and settings.rip_edges
+    use_range = validation.effective_normal_mode(settings) != "NONE" and settings.rip_edges
     if use_range:
         info_box.label(
             text="Estimated Min-Max (Edge-split Potential)",
@@ -337,7 +352,7 @@ class OBJECT_PT_VAT_OUTPUT(bpy.types.Panel):
 
         row = layout.row()
         row.prop(settings, "use_single_row")
-        if settings.image_format == "EXR32":
+        if not validation.is_ue_vat3(settings) and settings.image_format == "EXR32":
             row = layout.row()
             row.prop(
                 settings,

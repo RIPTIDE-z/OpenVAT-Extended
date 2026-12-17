@@ -90,6 +90,68 @@ class VATAnimEntry(bpy.types.PropertyGroup):
 class VATSettings(bpy.types.PropertyGroup):
     """场景级 OpenVAT 编码、代理网格与导出输出配置"""
 
+    # 目标编码协议: OpenVAT 通用格式或 UE4/UE5 Houdini VAT 3.0 SBD 协议
+    vat_protocol: bpy.props.EnumProperty(
+        name="Protocol",
+        description="Select target VAT encoding protocol and coordinate convention",
+        items=[
+            (
+                "openvat",
+                "OpenVAT (Standard)",
+                "Universal OpenVAT format with Blender preview decoder and remap_info.json",
+            ),
+            (
+                "ue_vat3_sbd",
+                "UE4/UE5 VAT 3.0 (Soft Body)",
+                "SideFX Houdini VAT 3.0 Soft Body Deformation format for UE4/UE5 "
+                "MF_VAT_SoftBodyDeformation",
+            ),
+        ],
+        default="ue_vat3_sbd",
+        translation_context=CONTEXT,
+    )
+
+    # UE VAT 3.0 SBD 法线模式: 默认四元数旋转贴图, 与当前项目母材质 M_SBD_VAT 默认开关完全对齐
+    ue_normal_mode: bpy.props.EnumProperty(
+        name="UE Normal Mode",
+        description="Choose how normals or TBN rotations are encoded for UE4/UE5 VAT 3.0",
+        items=[
+            (
+                "COMPRESSED_ALPHA",
+                "Compressed Alpha (1 Texture)",
+                "Pack 10-bit Lambert normals into Position.A for single-texture UE VAT 3.0 playback",
+            ),
+            (
+                "QUATERNION",
+                "Quaternion Rotation Map (2 Textures)",
+                "Export separate *_rot RGBA quaternion texture supporting surface normal maps",
+            ),
+        ],
+        default="QUATERNION",
+        translation_context=CONTEXT,
+    )
+
+    # UE 单位缩放系数 (默认 Blender 米制转 UE 厘米 100.0)
+    ue_unit_scale: bpy.props.FloatProperty(
+        name="UE Unit Scale",
+        description="Scale multiplier from Blender meters to Unreal Engine centimeters (default 100.0)",
+        default=100.0,
+        min=0.001,
+        max=10000.0,
+        translation_context=CONTEXT,
+    )
+
+    # 是否向导出的 FBX 静态网格写入 2 个隐藏角点三角形承载 LocalObjectBounds 元数据
+    ue_embed_bounds_geo: bpy.props.BoolProperty(
+        name="Embed Bounds Geometry",
+        description=(
+            "Append 2 hidden corner triangles carrying LocalObjectBounds metadata "
+            "(no Legacy parameters required)"
+        ),
+        default=True,
+        translation_context=CONTEXT,
+    )
+
     # 导出目录路径, 烘焙结果会写入该目录下的 <物体名>_vat 子文件夹
     vat_output_directory: bpy.props.StringProperty(
         name="Output Directory",
@@ -305,11 +367,11 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # 为 True 时采用单行排布 (宽=顶点数, 高=帧数), 为 False 时自动 2 的幂多行折行
+    # 默认关闭 (2 的幂多行排布, 符合 UE 项目 AssetCheck POT 规范); 开启后单行排布 (宽=顶点数, 高=帧数)
     use_single_row: bpy.props.BoolProperty(
         name="Use Single Row",
         description="Width of VAT in pixels becomes vertex count, height of VAT becomes frame count (exact)",
-        default=True,
+        default=False,
         translation_context=CONTEXT,
     )
 

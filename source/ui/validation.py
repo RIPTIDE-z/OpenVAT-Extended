@@ -67,10 +67,25 @@ def validate_scan_state(context):
     return None
 
 
+def is_ue_vat3(settings):
+    """判断当前是否启用 UE4/UE5 VAT 3.0 SBD 编码协议"""
+    return getattr(settings, "vat_protocol", "openvat") == "ue_vat3_sbd"
+
+
+def effective_encode_type(settings):
+    """返回当前协议下生效的编码类型 (UE VAT 3.0 固定走标准位置/法线编码)"""
+    return "DEFAULT" if is_ue_vat3(settings) else settings.encode_type
+
+
+def effective_normal_mode(settings):
+    """返回当前协议下生效的法线编码模式"""
+    return settings.ue_normal_mode if is_ue_vat3(settings) else settings.vat_normal_encoding
+
+
 def _validate_target(context, settings):
     """校验编码目标物体或目标集合是否有效"""
     # 自定义属性编码只走单物体路径, 避免集合模式下静默退回活动物体或空指针崩溃
-    if settings.encode_type == "CUSTOM" and settings.encode_target != "ACTIVE_OBJECT":
+    if effective_encode_type(settings) == "CUSTOM" and settings.encode_target != "ACTIVE_OBJECT":
         return ("Custom attributes mode requires Active Object target", {})
 
     if settings.encode_target == "ACTIVE_OBJECT":
@@ -128,12 +143,13 @@ def validate_encode_state(context):
     if scene.frame_end < scene.frame_start:
         return ("End frame must not be before start frame", {})
 
-    if settings.encode_type == "DEFAULT" and settings.proxy_method == "SELECTED_OBJECT":
+    enc_type = effective_encode_type(settings)
+    if enc_type == "DEFAULT" and settings.proxy_method == "SELECTED_OBJECT":
         proxy_err = _validate_custom_proxy_poll(context, settings)
         if proxy_err is not None:
             return proxy_err
 
-    if settings.encode_type == "CUSTOM":
+    if enc_type == "CUSTOM":
         attrs = (settings.custom_attr_1, settings.custom_attr_2, settings.custom_attr_3)
         if all(not name or name == "NONE" for name in attrs):
             return ("Select at least one custom attribute to encode", {})
@@ -141,21 +157,22 @@ def validate_encode_state(context):
     return validate_output_directory(context)
 
 
-def plan_settings_layout(settings, num_vertices, num_frames, protocol="openvat"):
+def plan_settings_layout(settings, num_vertices, num_frames, protocol=None):
     """按当前界面配置调用目标协议规划贴图与 UV 布局, 供预估面板与管线共用
 
     settings 场景的 VATSettings 配置对象
     num_vertices 待编码顶点数
     num_frames 待编码总帧数
-    protocol 编码协议 ID, 默认 "openvat"
+    protocol 可选编码协议 ID, 为 None 时自动读取 settings.vat_protocol
     返回 UVLayout 实例, 超出多行上限时返回 None
     """
-    profile = get_profile(protocol)
+    active_protocol = protocol or getattr(settings, "vat_protocol", "openvat")
+    profile = get_profile(active_protocol)
     return profile.plan_layout(
         num_vertices,
         num_frames,
-        encode_type=settings.encode_type,
-        normal_mode=settings.vat_normal_encoding,
+        encode_type=effective_encode_type(settings),
+        normal_mode=effective_normal_mode(settings),
         use_single_row=settings.use_single_row,
     )
 

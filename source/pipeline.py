@@ -76,6 +76,20 @@ def _safe_target_dir(output_dir, safe_name):
     return target_dir
 
 
+def _validate_custom_proxy_positions(context, custom_proxy_obj, num_verts):
+    """读取并校验自定义代理网格求值后的顶点数与目标一致"""
+    if custom_proxy_obj is None:
+        return None
+    pos = capture.read_proxy_positions(context, custom_proxy_obj)
+    if pos.shape[0] != num_verts:
+        raise PipelineValidationError(
+            "Custom proxy vertex count ({proxy_verts}) must match target ({target_verts})",
+            proxy_verts=pos.shape[0],
+            target_verts=num_verts,
+        )
+    return pos
+
+
 def run_bake(context, config, target):
     """执行一次完整的 VAT 烘焙流程并返回导出子目录 Path, 失败或结束后恢复原帧并精准清理临时数据
 
@@ -115,16 +129,9 @@ def run_bake(context, config, target):
 
         # 2. 对自定义代理使用求值后顶点数做一致校验, 兼容带修改器的代理网格
         num_verts = len(bake_obj.data.vertices)
-        preloaded_proxy_pos = None
-        if custom_proxy:
-            preloaded_proxy_pos = capture.read_proxy_positions(context, target.custom_proxy_obj)
-            proxy_verts = preloaded_proxy_pos.shape[0]
-            if proxy_verts != num_verts:
-                raise PipelineValidationError(
-                    "Custom proxy vertex count ({proxy_verts}) must match target ({target_verts})",
-                    proxy_verts=proxy_verts,
-                    target_verts=num_verts,
-                )
+        preloaded_proxy_pos = _validate_custom_proxy_positions(
+            context, target.custom_proxy_obj, num_verts
+        )
 
         uv_layout = profile.plan_layout(
             num_verts,
@@ -153,7 +160,6 @@ def run_bake(context, config, target):
 
         target_dir = _safe_target_dir(config.output_dir, config.output_name)
         target_dir.mkdir(parents=True, exist_ok=True)
-        helpers.ensure_node_group("ov_vat-decoder-vs")
 
         # 4. 单遍采集 -> 协议编码 -> 通用写盘 (元数据 JSON + 贴图) -> 预览与模型导出
         try:
@@ -174,6 +180,8 @@ def run_bake(context, config, target):
             ) from exc
 
         encoded = profile.encode(config, captured, uv_layout)
+        if encoded.enable_blender_preview:
+            helpers.ensure_node_group("ov_vat-decoder-vs")
 
         meta_path = target_dir / encoded.metadata_filename
         meta_path.write_text(json.dumps(encoded.metadata, indent=4), encoding="utf-8")
