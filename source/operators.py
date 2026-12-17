@@ -228,41 +228,6 @@ def _prepare_proxy_object(context, settings, obj, selected_temp):
     return temp_obj
 
 
-def _write_remap_bounds(context, settings, obj_name, remap_path):
-    """逐帧统计极值、写出 remap JSON 并把边界存入当前场景供节点组读取
-
-    context 当前 Blender 上下文
-    settings 场景的 VATSettings 配置对象
-    obj_name _ovbake 临时物体名称
-    remap_path 输出 remap_info.json 的完整路径
-    """
-    frame_start = context.scene.frame_start
-    frame_end = context.scene.frame_end
-    if settings.encode_type == "DEFAULT":
-        attribute_name = "colPos"
-        utils.make_remap_data(
-            obj_name,
-            attribute_name,
-            frame_start,
-            frame_end,
-            remap_path,
-            remap_path,
-            context.scene.vat_anim_data,
-            "",
-        )
-        bounds = utils.read_remap_info(remap_path, attribute_name)
-    else:
-        attrs = [settings.custom_attr_1, settings.custom_attr_2, settings.custom_attr_3]
-        utils.make_custom_data(obj_name, attrs, frame_start, frame_end, remap_path, remap_path)
-        bounds = utils.read_custom_info(remap_path, attrs)
-
-    # 将三通道 Min/Max 缓存到场景自定义属性, 供后续跟踪器与解码节点组读取
-    for key, val in zip(
-        ("min_x", "min_y", "min_z", "max_x", "max_y", "max_z"), bounds, strict=True
-    ):
-        context.scene[key] = val
-
-
 def _cleanup_temp_data(obj_name, obj, temp_obj, *, custom_proxy):
     """安全清理烘焙产生的临时对象与临时场景, 兼容中途异常回滚
 
@@ -439,9 +404,9 @@ class OBJECT_OT_CalculateVATResolution(bpy.types.Operator):
                     "Resolution exceeds 8192x8192 multi-row limit; "
                     "enable Single Row or reduce frames/vertices"
                 )
-            width, height, num_wraps, pack_normals = res
+            width, height, _num_wraps, _pack_normals = res
 
-            # 4. 冻结静态基准代理并准备输出子目录与内置节点组
+            # 4. 冻结静态基准代理并准备输出子目录与预览解码节点组
             obj.select_set(True)
             temp_obj = _prepare_proxy_object(context, settings, obj, selected_temp)
             output_rename = obj_name.replace("_ovbake", "")
@@ -449,33 +414,46 @@ class OBJECT_OT_CalculateVATResolution(bpy.types.Operator):
             if existing_obj:
                 bpy.data.objects.remove(existing_obj)
 
-            object_directory = export_directory / f"{output_rename}_vat"
+            output_name = f"{output_rename}_vat"
+            object_directory = export_directory / output_name
             object_directory.mkdir(parents=True, exist_ok=True)
             remap_path = str(object_directory / f"{output_rename}-remap_info.json")
 
-            for group_name in (
-                "ov_generated-pos",
-                "ov_vat-decoder-vs",
-                "ov_calculate-position-vs",
-            ):
-                utils.ensure_node_group(group_name)
+            # 仅追加预览解码节点组, 编码计算已完全由单遍 depsgraph + numpy 内存管线完成
+            utils.ensure_node_group("ov_vat-decoder-vs")
 
-            # 5. 挂载位移计算节点组, 扫描全帧极值并写入 remap_info.json
-            bpy.ops.object.select_all(action="DESELECT")
-            context.view_layer.objects.active = obj
-            obj.select_set(True)
+            # 5. 单遍时间轴采集全帧位移/法线或自定义浮点属性, 彻底替代多遍扫描与 EEVEE 逐帧渲染
+            captured = core.capture_animation_buffers(
+                context,
+                obj,
+                temp_obj,
+                settings,
+                frame_start,
+                original_scene.frame_end,
+            )
 
-            bpy.ops.object.modifier_add(type="NODES")
-            obj.modifiers[-1].name = "positionCalculation"
-            obj.modifiers[-1].node_group = bpy.data.node_groups["ov_generated-pos"]
-            utils.set_modifier_input(obj.modifiers[-1], "Socket_3", temp_obj)
-
-            _write_remap_bounds(context, settings, obj_name, remap_path)
+            # 6. 向量化计算重映射边界、写出 remap_info.json 并直接将 RGBA 像素矩阵落盘
+            image_result = core.encode_and_save_vat(
+                original_scene,
+                captured,
+                str(export_directory),
+                output_name,
+                width,
+                height,
+                num_frames,
+                remap_path,
+            )
             original_scene.frame_current = frame_start
 
-            # 6. 构建代理场景与 VAT 渲染场景, 完成逐帧渲染、预览创建与模型导出
-            core.setup_proxy_scene(
-                obj, num_frames, width, height, num_wraps, temp_obj, pack_normals, frame_start
+            # 7. 构建带 VAT_UV 的预览对象并按需导出静态代理模型
+            core.build_preview_and_export(
+                original_scene,
+                obj,
+                temp_obj,
+                image_result,
+                num_frames,
+                width,
+                height,
             )
             succeeded = True
             return object_directory

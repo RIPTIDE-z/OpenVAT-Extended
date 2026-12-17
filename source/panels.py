@@ -238,28 +238,36 @@ class VAT_PT_AnimDataPanel(bpy.types.Panel):
 
 
 def _collect_encoding_stats(context, settings):
-    """统计当前有效目标的顶点数与预估硬边拆点上限
+    """统计当前有效目标的顶点数与按需预估硬边拆点上限
 
     context 当前 Blender 上下文
     settings 场景的 VATSettings 配置对象
     返回 (目标名称, 当前顶点数, 最大拆边顶点数), 无有效网格目标时返回 None
     """
+    # 性能改进: 仅当同时启用拆边与法线编码时才估算拆边上限, 避免普通重绘期白白触发修改器求值
+    need_ripped = settings.vat_normal_encoding != "NONE" and settings.rip_edges
+
     if settings.encode_target == "ACTIVE_OBJECT":
         obj = getattr(context, "active_object", None) or getattr(context, "object", None)
         if obj is None or obj.type != "MESH" or len(obj.data.polygons) == 0:
             return None
-        return obj.name, len(obj.data.vertices), utils.get_virtual_ripped_vertex_count(obj)
+        v_count = len(obj.data.vertices)
+        max_verts = utils.get_virtual_ripped_vertex_count(obj) if need_ripped else v_count
+        return obj.name, v_count, max_verts
 
     coll = settings.vat_collection
     if coll is None:
         return None
-    # 集合合并模式下累加集合内所有网格的顶点数与拆边上限
+    # 集合合并模式下累加集合内所有网格的顶点数与按需拆边上限
     num_vertices = 0
     max_verts = 0
     for child_obj in coll.all_objects:
         if child_obj.type == "MESH":
-            num_vertices += len(child_obj.data.vertices)
-            max_verts += utils.get_virtual_ripped_vertex_count(child_obj)
+            v_count = len(child_obj.data.vertices)
+            num_vertices += v_count
+            max_verts += (
+                utils.get_virtual_ripped_vertex_count(child_obj) if need_ripped else v_count
+            )
     if num_vertices == 0:
         return None
     return coll.name, num_vertices, max_verts

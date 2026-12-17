@@ -163,24 +163,21 @@ def _instrument_timings():
 
     返回 dict, 键为各阶段名称, 值为累计秒数
     """
-    from source import core, operators, utils
+    from source import core, operators
 
     timings = {
         "geo_bake_s": 0.0,
-        "remap_scan_s": 0.0,
+        "capture_s": 0.0,
+        "encode_save_s": 0.0,
         "uv_map_s": 0.0,
-        "render_vat_s": 0.0,
-        "render_nrm_s": 0.0,
         "export_mesh_s": 0.0,
         "cleanup_s": 0.0,
     }
     patches = (
         (core, "create_geo_nodes_bake", "geo_bake_s"),
-        (utils, "make_remap_data", "remap_scan_s"),
-        (utils, "make_custom_data", "remap_scan_s"),
+        (core, "capture_animation_buffers", "capture_s"),
+        (core, "encode_and_save_vat", "encode_save_s"),
         (core, "create_uv_map", "uv_map_s"),
-        (core, "render_vat_scene", "render_vat_s"),
-        (core, "render_vat_nrml", "render_nrm_s"),
         (core, "export_vat_model", "export_mesh_s"),
         (operators, "_cleanup_temp_data", "cleanup_s"),
     )
@@ -408,10 +405,9 @@ def measure_once(name, spec, *, trace_memory=False):
             "total_s": total_s,
             "ms_per_frame": total_s / spec["frames"] * 1000.0,
             "geo_bake_s": timings["geo_bake_s"],
-            "remap_scan_s": timings["remap_scan_s"],
+            "capture_s": timings["capture_s"],
+            "encode_save_s": timings["encode_save_s"],
             "uv_map_s": timings["uv_map_s"],
-            "render_vat_s": timings["render_vat_s"],
-            "render_nrm_s": timings["render_nrm_s"],
             "export_mesh_s": timings["export_mesh_s"],
             "cleanup_s": timings["cleanup_s"],
             "other_s": other_s,
@@ -435,10 +431,9 @@ def aggregate_runs(runs, py_peak_mb=None):
     float_keys = (
         "total_s",
         "geo_bake_s",
-        "remap_scan_s",
+        "capture_s",
+        "encode_save_s",
         "uv_map_s",
-        "render_vat_s",
-        "render_nrm_s",
         "export_mesh_s",
         "cleanup_s",
         "other_s",
