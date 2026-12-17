@@ -1,0 +1,55 @@
+[project]
+name = "openvat_extended"
+version = "0.0.1"
+description = "Vertex Animation Texture (VAT) encoding and engine-compatible pipeline add-on for Blender"
+requires-python = ">=3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "blender-python-stubs",
+    "pytest",
+    "ruff",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+indent-width = 4
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+
+[tool.ruff.lint]
+select = [
+    "E4",      # 基础导入错误
+    "E7",      # 语句格式
+    "E9",      # 严重语法错误
+    "F",       # Pyflakes
+    "I",       # 导入排序
+    "B",       # 潜在 Bug
+    "UP",      # Python 语法现代化
+    "C4",      # 推导式优化
+    "PIE",     # 不必要或易错的代码
+    "PTH",     # 推荐 pathlib
+    "ARG",     # 未使用的参数
+    "RUF",     # Ruff 专有规则
+    "FURB",    # 现代化代码重构
+    "C90",     # 圈复杂度
+    "PLR0913", # 参数过多
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 8
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests/unit"]
+log_cli = true
+log_cli_level = "INFO"

@@ -1,0 +1,29 @@
+schema_version = "1.0.0"
+
+id = "openvat_extended"
+version = "0.0.1"
+name = "OpenVAT Extended"
+tagline = "Encode and preview vertex animation textures"
+maintainer = "RIPTIDEz"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+tags = ["Animation", "Geometry Nodes", "Game Engine"]
+
+copyright = [
+  "2024 Luke Stilson",
+  "2026 RIPTIDEz",
+]
+platforms = ["windows-x64", "macos-arm64", "linux-x64"]
+
+[permissions]
+files = "Import/export VAT data from/to disk (in a location you specify)"
+
+[build]
+# Python caches are not extension runtime files
+paths_exclude_pattern = ["__pycache__/", "*.pyc"]
