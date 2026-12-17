@@ -50,16 +50,18 @@ def plan_uv_layout(
     packed=False,
     vertex_order="reversed",
     row_layout="wrap_major",
+    target_width=None,
 ):
-    """按单行或 2 的幂多行策略规划贴图与 UV 布局契约
+    """按单行、定宽 CustomSize 或 2 的幂多行策略规划贴图与 UV 布局契约
 
     num_vertices 待编码顶点数
     num_frames 待编码总帧数
-    use_single_row 为 True 时贴图宽等于顶点数, 为 False 时自动 2 的幂多行折行
+    use_single_row 为 True 时贴图宽等于顶点数, 为 False 时按 target_width 或 2 的幂折行
     packed 是否在单张贴图上下半区打包位置与法线
     vertex_order 顶点槽位顺序 ("reversed" 或 "ascending")
     row_layout 多行排布方式 ("wrap_major" 为 OpenVAT 连续折行块, "frame_major" 为 Houdini VAT 3.0 帧交错行)
-    返回 UVLayout 实例, 超出多行上限时返回 None
+    target_width 可选定宽上限 (如 1024); 设置且 use_single_row=False 时采用 CustomSize 精确高度排布
+    返回 UVLayout 实例, 超出 8192 分辨率上限时返回 None
     """
     if use_single_row:
         height = num_frames * 2 if packed else num_frames
@@ -68,6 +70,24 @@ def plan_uv_layout(
             height=height,
             num_frames=num_frames,
             num_wraps=1,
+            vertex_order=vertex_order,
+            row_layout=row_layout,
+        )
+
+    if target_width is not None:
+        max_w = int(target_width)
+        if max_w < 1 or max_w > 8192:
+            return None
+        width = min(max_w, num_vertices)
+        num_wraps = math.ceil(num_vertices / width)
+        height = num_frames * num_wraps * (2 if packed else 1)
+        if height > 8192:
+            return None
+        return UVLayout(
+            width=width,
+            height=height,
+            num_frames=num_frames,
+            num_wraps=num_wraps,
             vertex_order=vertex_order,
             row_layout=row_layout,
         )

@@ -86,3 +86,23 @@ def test_import_vat_asset_guards_outside_unreal():
     """在非 Unreal 环境下调用 import_vat_asset 时清晰抛出 RuntimeError"""
     with pytest.raises(RuntimeError, match="Unreal Engine Python"):
         ue_import_vat.import_vat_asset("a.vat.json", "/Game/Test", "/Game/M_Parent")
+
+
+def test_manifest_file_and_content_folder_path_security(tmp_path):
+    """拦截 *.vat.json 中的路径穿越文件名以及非 /Game/ 或含 .. 的 UE Content 目标路径"""
+    valid_file = tmp_path / "Demo.fbx"
+    valid_file.write_text("stub", encoding="utf-8")
+    assert (
+        ue_import_vat._resolve_manifest_file(tmp_path, "Demo.fbx", "mesh") == valid_file.resolve()
+    )
+
+    outside = tmp_path.parent / "outside.fbx"
+    for bad_rel in ("../outside.fbx", str(outside), "../../Windows/win.ini"):
+        with pytest.raises(ValueError, match="Unsafe mesh path"):
+            ue_import_vat._resolve_manifest_file(tmp_path, bad_rel, "mesh")
+
+    assert ue_import_vat._normalize_content_folder("/Game/VFX/VAT/") == "/Game/VFX/VAT"
+    assert ue_import_vat._normalize_content_folder("Game/VFX/VAT") == "/Game/VFX/VAT"
+    for bad_folder in ("/Engine/Materials", "/Game/../Engine", "", "C:/Temp"):
+        with pytest.raises(ValueError, match="Invalid UE Content destination folder"):
+            ue_import_vat._normalize_content_folder(bad_folder)

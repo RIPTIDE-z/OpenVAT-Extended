@@ -298,24 +298,62 @@ def test_ue_vat3_encode_quaternion_and_ldr_png16():
     assert abs(dec["num_frames"] - 10.0) < 1e-4
 
 
+def test_plan_layout_rejects_rows_above_1980():
+    """折行数超过 SideFXLabs VAT 3.0 1980 行百位编码上限时 plan_layout 提前返回 None"""
+    # 1981 * 8192 = 16,228,352 顶点在 8192 宽度下需 1981 行, 超过 1980 行上限
+    assert profile_ue.plan_layout(1981 * 8192, 2, use_single_row=False) is None
+
+
+def test_ue_vat3_in_place_false_preserves_caller_buffers():
+    """in_place=False 时不篡改调用方传入的 deltas/normals/tangents 原始数组"""
+    captured = _make_sample_captured(num_frames=6, num_verts=16)
+    deltas_orig = captured.deltas.copy()
+    normals_orig = captured.normals.copy()
+    tangents_orig = captured.tangents.copy()
+    uv_layout = profile_ue.plan_layout(16, 6, use_single_row=True)
+    cfg = BakeConfig(
+        output_dir=Path(),
+        output_name="KeepOrig",
+        frame_start=1,
+        frame_end=6,
+        fps=30,
+        protocol="ue_vat3_sbd",
+        normal_mode="QUATERNION",
+        image_format="EXR16",
+        use_single_row=True,
+    )
+    profile_ue.encode(cfg, captured, uv_layout, in_place=False)
+    assert np.array_equal(captured.deltas, deltas_orig)
+    assert np.array_equal(captured.normals, normals_orig)
+    assert np.array_equal(captured.tangents, tangents_orig)
+
+
+# 依次覆盖: 定宽 1024 CustomSize (1354v -> 1024x24, v_pad=1)、3 行 POT (num_rows>1, v_pad<1)、小网格 POT (u_pad<1 且 v_pad<1)、单行排布
 @pytest.mark.parametrize(
-    ("num_verts", "num_frames", "use_single_row"),
+    ("num_verts", "num_frames", "use_single_row", "target_width"),
     [
-        (1354, 12, False),  # 3-row POT (512x512 or 256x256, num_rows > 1, v_pad < 1)
-        (20, 10, False),  # small POT (64x32, u_pad < 1 AND v_pad < 1)
-        (37, 15, True),  # single row (u_pad == 1, v_pad == 1)
+        (1354, 12, False, 1024),
+        (20, 10, False, 1024),
+        (1354, 12, False, None),
+        (20, 10, False, None),
+        (37, 15, True, None),
     ],
 )
 def test_ue_vat3_full_shader_emulation_every_vertex_every_frame(
-    num_verts, num_frames, use_single_row
+    num_verts, num_frames, use_single_row, target_width
 ):
-    """完整仿真 UE4 MF_VAT_SoftBodyDeformation 采样全部顶点与全部帧, 验证单行/多行 POT 零错位"""
+    """完整仿真 UE4 MF_VAT_SoftBodyDeformation 采样全部顶点与全部帧, 验证 CustomSize/POT/单行零错位"""
     from source.core.layout import compute_loop_uvs
 
     captured = _make_sample_captured(num_frames=num_frames, num_verts=num_verts)
-    uv_layout = profile_ue.plan_layout(num_verts, num_frames, use_single_row=use_single_row)
+    uv_layout = profile_ue.plan_layout(
+        num_verts, num_frames, use_single_row=use_single_row, target_width=target_width
+    )
     assert uv_layout is not None
     assert uv_layout.row_layout == "frame_major"
+    if target_width is not None:
+        assert uv_layout.width == min(target_width, num_verts)
+        assert uv_layout.height == num_frames * uv_layout.num_wraps
 
     cfg = BakeConfig(
         output_dir=Path(),
@@ -327,9 +365,23 @@ def test_ue_vat3_full_shader_emulation_every_vertex_every_frame(
         normal_mode="QUATERNION",
         image_format="EXR16",
         use_single_row=use_single_row,
+        target_width=target_width,
         embed_bounds_geo=True,
     )
+    deltas_gt = blender_to_ue_positions(captured.deltas, unit_scale=100.0)
+    normals_gt = blender_to_ue_vectors(captured.normals)
+
     encoded = profile_ue.encode(cfg, captured, uv_layout)
+    if target_width is not None:
+        assert encoded.textures[0].filename == "EmuTest_CustomSize_pos.exr"
+        assert encoded.textures[1].filename == "EmuTest_CustomSize_rot.exr"
+        assert encoded.metadata["textures"]["position"]["v_pad"] == 1.0
+        assert (
+            encoded.metadata["engine_presets"]["ue_vat3_sbd"]["static_switches"][
+                "Interframe Interpolation"
+            ]
+            is True
+        )
     pos_canvas = encoded.textures[0].pixels_rgba
     rot_canvas = encoded.textures[1].pixels_rgba
     bmin = encoded.metadata["remap"]["packed_bound_min"]
@@ -353,8 +405,6 @@ def test_ue_vat3_full_shader_emulation_every_vertex_every_frame(
     u_pad = np.float32(dec_b["u_pad"])
     v_pad = np.float32(dec_b["v_pad"])
     n_dec = np.float32(dec_b["num_frames"])
-    deltas_gt = blender_to_ue_positions(captured.deltas, unit_scale=100.0)
-    normals_gt = blender_to_ue_vectors(captured.normals)
 
     # 3. 遍历每一帧、每一个顶点按 UE4 SampleU/SampleV 近邻采样核对位置与法线
     cols = np.floor((uv1_u * u_pad) * np.float32(uv_layout.width)).astype(np.int32)

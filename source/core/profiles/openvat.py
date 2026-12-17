@@ -23,7 +23,13 @@ def round_to_nearest_ten(val, func):
 
 
 def plan_layout(
-    num_vertices, num_frames, *, encode_type="DEFAULT", normal_mode="PACKED", use_single_row=True
+    num_vertices,
+    num_frames,
+    *,
+    encode_type="DEFAULT",
+    normal_mode="PACKED",
+    use_single_row=True,
+    target_width=None,
 ):
     """按 OpenVAT 协议规则规划贴图尺寸与倒序 VAT_UV 布局
 
@@ -32,8 +38,10 @@ def plan_layout(
     encode_type 编码模式 ("DEFAULT" 或 "CUSTOM")
     normal_mode 法线输出方式 ("NONE" / "PACKED" / "SEPARATE")
     use_single_row 是否单行排布
+    target_width 兼容统一协议签名的可选定宽参数 (OpenVAT 保持单行或 2 的幂)
     返回 UVLayout 实例, 超出 8192 多行上限时返回 None
     """
+    _ = target_width
     packed = encode_type != "CUSTOM" and normal_mode == "PACKED"
     return plan_uv_layout(
         num_vertices,

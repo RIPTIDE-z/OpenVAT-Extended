@@ -241,7 +241,7 @@ def test_multirow_pot_disk_exr_ue4_shader_roundtrip_and_ui_operator(tmp_dir):
         settings.vat_protocol = "ue_vat3_sbd"
         settings.ue_normal_mode = "COMPRESSED_ALPHA"
         settings.image_format = "EXR16"
-        settings.use_single_row = False
+        settings.ue_layout_mode = "POT"
         settings.vat_transform = "RELATIVE"
         settings.ue_unit_scale = 100.0
         settings.ue_embed_bounds_geo = True
@@ -328,18 +328,21 @@ def test_multirow_pot_disk_exr_ue4_shader_roundtrip_and_ui_operator(tmp_dir):
 
 
 def test_out_of_the_box_defaults_match_project_m_sbd_vat(tmp_dir):
-    """测试 5: 校验插件开箱默认参数直接对齐当前项目 M_SBD_VAT 母材质与 UE POT 资产规范"""
+    """测试 5: 校验插件开箱默认参数对齐项目上线 M_SBD_VAT 实例 (1024 CustomSize + 帧间插值 + 四元数)"""
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.5))
+    # 使用 >1024 顶点的细分球体, 验证默认 1024 定宽 CustomSize 折行为 2 行且精确高度 = 2 * 10 = 20
+    bpy.ops.mesh.primitive_uv_sphere_add(
+        segments=40, ring_count=32, radius=0.8, location=(0.0, 0.0, 0.8)
+    )
     obj = bpy.context.active_object
     obj.name = "DefaultProjectAsset"
     scene = bpy.context.scene
     scene.frame_start = 1
     scene.frame_end = 10
     scene.render.fps = 30
-    obj.location = (0.0, 0.0, 0.5)
+    obj.location = (0.0, 0.0, 0.8)
     obj.keyframe_insert(data_path="location", frame=1)
-    obj.location = (0.8, -0.4, 1.2)
+    obj.location = (0.8, -0.4, 1.5)
     obj.keyframe_insert(data_path="location", frame=10)
 
     import source
@@ -349,13 +352,15 @@ def test_out_of_the_box_defaults_match_project_m_sbd_vat(tmp_dir):
         s = scene.vat_settings
         assert s.vat_protocol == "ue_vat3_sbd"
         assert s.ue_normal_mode == "QUATERNION"
-        assert s.use_single_row is False
+        assert s.ue_layout_mode == "CUSTOM_WIDTH"
+        assert s.ue_target_width == "1024"
+        assert s.ue_interframe_interpolation is True
         assert s.ue_embed_bounds_geo is True
         assert abs(s.ue_unit_scale - 100.0) < 1e-6
         assert s.image_format == "EXR16"
         assert s.mesh_format == "FBX"
 
-        # 仅填写输出目录即可一键产出符合 M_SBD_VAT 的 POT 双 EXR16 + FBX + *.vat.json
+        # 仅填写输出目录即可一键产出符合项目上线规范的 1024 CustomSize 双 EXR16 + FBX + *.vat.json
         s.vat_output_directory = str(tmp_dir)
         res = bpy.ops.object.calculate_vat_resolution()
         assert res == {"FINISHED"}
@@ -364,12 +369,17 @@ def test_out_of_the_box_defaults_match_project_m_sbd_vat(tmp_dir):
 
     out_dir = tmp_dir / "DefaultProjectAsset_vat"
     assert (out_dir / "DefaultProjectAsset.fbx").is_file()
-    assert (out_dir / "DefaultProjectAsset_pos.exr").is_file()
-    assert (out_dir / "DefaultProjectAsset_rot.exr").is_file()
+    assert (out_dir / "DefaultProjectAsset_CustomSize_pos.exr").is_file()
+    assert (out_dir / "DefaultProjectAsset_CustomSize_rot.exr").is_file()
     meta = json.loads((out_dir / "DefaultProjectAsset.vat.json").read_text(encoding="utf-8"))
+    pos = meta["textures"]["position"]
+    assert pos["width"] == 1024
+    assert pos["num_rows"] >= 2
+    assert pos["height"] == 10 * pos["num_rows"]
+    assert pos["v_pad"] == 1.0
     sw = meta["engine_presets"]["ue_vat3_sbd"]["static_switches"]
     assert sw["Auto Playback"] is True
-    assert sw["Interframe Interpolation"] is False
+    assert sw["Interframe Interpolation"] is True
     assert sw["Use Compressed Normals"] is False
     assert sw["Compressed Normals Are in Position Alpha"] is False
     assert sw["Support Legacy Parameters and Instancing"] is False

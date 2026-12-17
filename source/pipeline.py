@@ -139,6 +139,7 @@ def run_bake(context, config, target):
             encode_type=config.encode_type,
             normal_mode=config.normal_mode,
             use_single_row=config.use_single_row,
+            target_width=config.target_width,
         )
         if uv_layout is None:
             raise PipelineValidationError(

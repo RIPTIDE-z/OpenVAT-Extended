@@ -94,9 +94,33 @@ def _notify_asset_changed(asset):
         asset.post_edit_change()
 
 
+def _normalize_content_folder(dest_folder):
+    """校验并标准化 UE Content 目标路径, 强制以 /Game 开头且禁止 .. 路径穿越"""
+    raw = (dest_folder or "").strip().replace("\\", "/")
+    parts = [p for p in raw.split("/") if p]
+    if not parts or parts[0] != "Game" or any(p == ".." for p in parts):
+        raise ValueError(
+            f"Invalid UE Content destination folder (must be under /Game): {dest_folder!r}"
+        )
+    return "/" + "/".join(parts)
+
+
+def _resolve_manifest_file(base_dir, rel_name, label):
+    """解析清单中声明的相对文件名, 严格校验其位于清单目录之内以防路径穿越"""
+    if not rel_name or not isinstance(rel_name, str):
+        raise ValueError(f"Invalid {label} filename in VAT manifest: {rel_name!r}")
+    base_resolved = Path(base_dir).resolve()
+    candidate = (base_resolved / rel_name).resolve()
+    if base_resolved not in candidate.parents:
+        raise ValueError(f"Unsafe {label} path outside manifest directory: {rel_name!r}")
+    if not candidate.is_file():
+        raise FileNotFoundError(f"VAT {label} file not found: {candidate}")
+    return candidate
+
+
 def _ensure_content_folder(dest_folder):
     """标准化并确保目标 Content 文件夹已存在"""
-    folder = "/" + dest_folder.strip("/")
+    folder = _normalize_content_folder(dest_folder)
     if not unreal.EditorAssetLibrary.does_directory_exist(folder):
         unreal.EditorAssetLibrary.make_directory(folder)
     return folder
@@ -411,10 +435,8 @@ def _import_manifest_textures(manifest, base_dir, dest_folder):
         tex_meta = manifest["textures"].get(role)
         if tex_meta is None:
             continue
-        tex_file = base_dir / tex_meta["file"]
-        if not tex_file.is_file():
-            raise FileNotFoundError(f"VAT {role} texture not found: {tex_file}")
-        tex_stem = Path(tex_meta["file"]).stem
+        tex_file = _resolve_manifest_file(base_dir, tex_meta.get("file"), f"{role} texture")
+        tex_stem = tex_file.stem
         textures_map[role] = _import_vat_texture(tex_file, dest_folder, f"T_{tex_stem}", tex_meta)
     return textures_map
 
@@ -450,9 +472,7 @@ def import_vat_asset(
     stem = Path(manifest["mesh"]["file"]).stem
 
     # 1. 导入静态代理网格
-    mesh_file = base_dir / manifest["mesh"]["file"]
-    if not mesh_file.is_file():
-        raise FileNotFoundError(f"VAT mesh file not found: {mesh_file}")
+    mesh_file = _resolve_manifest_file(base_dir, manifest["mesh"].get("file"), "mesh")
     is_hdr = bool(manifest["textures"]["position"].get("hdr", True))
     mesh_asset = _import_vat_mesh(
         mesh_file, dest_folder, f"SM_{stem}", manifest["mesh"], is_hdr=is_hdr

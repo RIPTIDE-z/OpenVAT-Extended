@@ -93,6 +93,7 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
                 box.label(text="UE VAT 3.0 Settings", text_ctxt=CONTEXT, icon="PREFERENCES")
                 box.prop(settings, "ue_unit_scale")
                 box.prop(settings, "ue_embed_bounds_geo")
+                box.prop(settings, "ue_interframe_interpolation")
             else:
                 row.prop(settings, "vat_normal_encoding", text="")
         else:
@@ -292,10 +293,17 @@ def _draw_encoding_details(layout, context, settings):
             translate=False,
             icon="FILE_IMAGE" if use_range else "IMAGE_DATA",
         )
-    if settings.use_single_row:
+    use_single_row, target_width = validation.effective_layout_args(settings)
+    if use_single_row:
         info_box.label(
             text="Single Row Mode Enabled",
             text_ctxt=CONTEXT,
+            icon="SEQ_LUMA_WAVEFORM",
+        )
+    elif target_width is not None:
+        info_box.label(
+            text=tr("CustomSize Fixed Width ({width} px)", width=target_width),
+            translate=False,
             icon="SEQ_LUMA_WAVEFORM",
         )
 
@@ -350,16 +358,23 @@ class OBJECT_PT_VAT_OUTPUT(bpy.types.Panel):
         grid.label(text="Image Format", text_ctxt=CONTEXT)
         grid.prop(settings, "image_format", text="")
 
-        row = layout.row()
-        row.prop(settings, "use_single_row")
-        if not validation.is_ue_vat3(settings) and settings.image_format == "EXR32":
+        if validation.is_ue_vat3(settings):
+            grid.label(text="UE Texture Layout", text_ctxt=CONTEXT)
+            grid.prop(settings, "ue_layout_mode", text="")
+            if settings.ue_layout_mode == "CUSTOM_WIDTH":
+                grid.label(text="Max Texture Width", text_ctxt=CONTEXT)
+                grid.prop(settings, "ue_target_width", text="")
+        else:
             row = layout.row()
-            row.prop(
-                settings,
-                "no_remap",
-                text="Use Absolute Values",
-                text_ctxt=CONTEXT,
-            )
+            row.prop(settings, "use_single_row")
+            if settings.image_format == "EXR32":
+                row = layout.row()
+                row.prop(
+                    settings,
+                    "no_remap",
+                    text="Use Absolute Values",
+                    text_ctxt=CONTEXT,
+                )
 
         box = layout.box()
         box.prop(settings, "show_encoding_info", icon="INFO", emboss=False)

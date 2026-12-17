@@ -152,6 +152,59 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
+    # UE VAT 3.0 帧间插值开关: 默认开启, 对齐项目全部 15 个上线 M_SBD_VAT 实例 (20~24 FPS 烘焙低显存平滑播放)
+    ue_interframe_interpolation: bpy.props.BoolProperty(
+        name="Interframe Interpolation",
+        description=(
+            "Enable Interframe Interpolation in exported UE VAT 3.0 material preset for smooth "
+            "playback at lower baked framerates"
+        ),
+        default=True,
+        translation_context=CONTEXT,
+    )
+
+    # UE VAT 3.0 贴图排布策略: 默认定宽 1024 CustomSize (精确高度无 V 填充, 自动附加 _CustomSize 命名以通过 AssetCheck)
+    ue_layout_mode: bpy.props.EnumProperty(
+        name="UE Texture Layout",
+        description="Choose texture packing strategy for UE4/UE5 VAT 3.0",
+        items=[
+            (
+                "CUSTOM_WIDTH",
+                "CustomSize Fixed Width (1024)",
+                "Pack into fixed max width with exact height (frames x rows, zero V padding) "
+                "and _CustomSize filename tag matching project UE AssetCheck",
+            ),
+            (
+                "POT",
+                "Power of Two (Multi-Row)",
+                "Pack into 64-8192 Power-of-Two dimensions with automatic U/V padding",
+            ),
+            (
+                "SINGLE_ROW",
+                "Single Row (Width = Vertices)",
+                "Width equals vertex count and height equals frame count",
+            ),
+        ],
+        default="CUSTOM_WIDTH",
+        translation_context=CONTEXT,
+    )
+
+    # UE 定宽 CustomSize 模式下的最大贴图宽度 (默认 1024, 与项目上线 Houdini VAT 3.0 资产一致)
+    ue_target_width: bpy.props.EnumProperty(
+        name="Max Texture Width",
+        description="Maximum texture width in pixels for UE CustomSize fixed-width layout",
+        items=[
+            ("256", "256", "Maximum width of 256 pixels"),
+            ("512", "512", "Maximum width of 512 pixels"),
+            ("1024", "1024", "Maximum width of 1024 pixels (project default)"),
+            ("2048", "2048", "Maximum width of 2048 pixels"),
+            ("4096", "4096", "Maximum width of 4096 pixels"),
+            ("8192", "8192", "Maximum width of 8192 pixels"),
+        ],
+        default="1024",
+        translation_context=CONTEXT,
+    )
+
     # 导出目录路径, 烘焙结果会写入该目录下的 <物体名>_vat 子文件夹
     vat_output_directory: bpy.props.StringProperty(
         name="Output Directory",

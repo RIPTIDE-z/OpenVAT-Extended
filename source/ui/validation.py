@@ -82,6 +82,18 @@ def effective_normal_mode(settings):
     return settings.ue_normal_mode if is_ue_vat3(settings) else settings.vat_normal_encoding
 
 
+def effective_layout_args(settings):
+    """返回当前协议下生效的 (use_single_row, target_width) 排布参数对"""
+    if is_ue_vat3(settings):
+        mode = getattr(settings, "ue_layout_mode", "CUSTOM_WIDTH")
+        if mode == "SINGLE_ROW":
+            return True, None
+        if mode == "CUSTOM_WIDTH":
+            return False, int(getattr(settings, "ue_target_width", "1024"))
+        return False, None
+    return settings.use_single_row, None
+
+
 def _validate_target(context, settings):
     """校验编码目标物体或目标集合是否有效"""
     # 自定义属性编码只走单物体路径, 避免集合模式下静默退回活动物体或空指针崩溃
@@ -142,6 +154,8 @@ def validate_encode_state(context):
 
     if scene.frame_end < scene.frame_start:
         return ("End frame must not be before start frame", {})
+    if is_ue_vat3(settings) and scene.frame_end <= scene.frame_start:
+        return ("UE VAT 3.0 requires at least 2 frames (End Frame > Start Frame)", {})
 
     enc_type = effective_encode_type(settings)
     if enc_type == "DEFAULT" and settings.proxy_method == "SELECTED_OBJECT":
@@ -168,12 +182,14 @@ def plan_settings_layout(settings, num_vertices, num_frames, protocol=None):
     """
     active_protocol = protocol or getattr(settings, "vat_protocol", "openvat")
     profile = get_profile(active_protocol)
+    use_single_row, target_width = effective_layout_args(settings)
     return profile.plan_layout(
         num_vertices,
         num_frames,
         encode_type=effective_encode_type(settings),
         normal_mode=effective_normal_mode(settings),
-        use_single_row=settings.use_single_row,
+        use_single_row=use_single_row,
+        target_width=target_width,
     )
 
 

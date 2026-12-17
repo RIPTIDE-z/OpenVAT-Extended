@@ -70,6 +70,12 @@ def case_poll_state_machine():
         harness.check("有效状态下启用打开目录", bpy.ops.object.open_output_directory.poll())
         harness.check("有效状态下启用扫描属性", bpy.ops.object.scan_attributes.poll())
 
+        # UE VAT 3.0 至少需要 2 帧 (frame_end == frame_start 时置灰)
+        scene.frame_end = scene.frame_start
+        harness.check("UE VAT 3.0 单帧禁用烘焙", not bpy.ops.object.calculate_vat_resolution.poll())
+        scene.frame_end = 5
+        harness.check("恢复多帧重新启用烘焙", bpy.ops.object.calculate_vat_resolution.poll())
+
         # 编辑模式应置灰, 切回物体模式恢复
         bpy.ops.object.mode_set(mode="EDIT")
         harness.check("编辑模式禁用烘焙", not bpy.ops.object.calculate_vat_resolution.poll())

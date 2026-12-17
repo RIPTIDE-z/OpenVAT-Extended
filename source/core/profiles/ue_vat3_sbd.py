@@ -31,6 +31,8 @@ from ..layout import compute_loop_uvs, plan_uv_layout, scatter_frames_interleave
 # 支持的 UE VAT 3.0 SBD 法线模式
 NORMAL_COMPRESSED_ALPHA = "COMPRESSED_ALPHA"
 NORMAL_QUATERNION = "QUATERNION"
+# 离线自检单帧最多抽检顶点数 (超大规模网格均匀跨行采样, 兼顾全折行覆盖与毫秒级耗时)
+MAX_VALIDATION_VERTICES = 65536
 
 
 def plan_layout(
@@ -40,25 +42,32 @@ def plan_layout(
     encode_type="DEFAULT",
     normal_mode=NORMAL_COMPRESSED_ALPHA,
     use_single_row=True,
+    target_width=None,
 ):
-    """按 UE VAT 3.0 SBD 协议规划贴图分辨率与正序 ascending UVLayout
+    """按 UE VAT 3.0 SBD 协议规划贴图分辨率与正序 ascending + 帧交错 frame_major UVLayout
 
     num_vertices 待编码顶点数
     num_frames 待编码总帧数
     encode_type 兼容接口占位参数 (UE VAT 3.0 SBD 始终输出位移与法线/旋转)
     normal_mode 法线编码方式 (单图或双图均不翻倍贴图高度)
-    use_single_row 为 True 时单行排布, 为 False 时按 2 的幂多行折行
-    返回 UVLayout 实例, 超出 8192 多行上限时返回 None
+    use_single_row 为 True 时单行排布, 为 False 时按 target_width (CustomSize) 或 2 的幂多行折行
+    target_width 可选定宽上限 (如 1024), 设置时采用精确高度 num_frames * num_wraps (v_pad == 1.0)
+    返回 UVLayout 实例, 超出 8192 分辨率或 1980 折行上限时返回 None
     """
     _ = encode_type, normal_mode
-    return plan_uv_layout(
+    layout = plan_uv_layout(
         num_vertices,
         num_frames,
         use_single_row=use_single_row,
         packed=False,
         vertex_order="ascending",
         row_layout="frame_major",
+        target_width=target_width,
     )
+    # SideFXLabs VAT 3.0 Bounds 百位编码协议上限为 1980 行, 超限时前置拦截避免采集完才报错
+    if layout is None or layout.num_wraps > 1980:
+        return None
+    return layout
 
 
 def encode_lambert_10bit(normals_ue):
@@ -68,36 +77,46 @@ def encode_lambert_10bit(normals_ue):
     返回 shape=(...,) 的 float32 Alpha 数组, 经 EXR16/PNG16 往返后 UE4 解码 100% 无 NaN
     """
     n = np.asarray(normals_ue, dtype=np.float32)
+    nz = n[..., 2]
     # 精确南极 (0, 0, -1) 处 8*nz+8 == 0, 需显式映射到安全南极边缘避免除零翻转至北极
-    south = n[..., 2] < np.float32(-0.9995)
-    p = np.sqrt(np.maximum(np.float32(8.0) * n[..., 2] + np.float32(8.0), np.float32(1e-6)))
-    f2 = n[..., :2] / p[..., None] + np.float32(0.5)
-    f2 = np.where(south[..., None], np.array([0.5, 0.02], dtype=np.float32), f2)
+    south = nz < np.float32(-0.9995)
+    inv_p = np.float32(1.0) / np.sqrt(
+        np.maximum(np.float32(8.0) * nz + np.float32(8.0), np.float32(1e-6))
+    )
+    cx = n[..., 0] * inv_p
+    cy = n[..., 1] * inv_p
+    if np.any(south):
+        cx = np.where(south, np.float32(0.0), cx)
+        cy = np.where(south, np.float32(-0.48), cy)
 
     # 半径收缩至 0.485 并在量化后校验 f_dec < 3.995, 确保 UE4 sqrt(1 - dot/4) 在 float16 下绝对无 NaN
-    c = f2 - np.float32(0.5)
-    r = np.linalg.norm(c, axis=-1, keepdims=True)
-    max_r = np.float32(0.485)
-    scale = np.where(r > max_r, max_r / np.maximum(r, np.float32(1e-8)), np.float32(1.0))
-    f2_safe = np.clip(np.float32(0.5) + c * scale, np.float32(0.0), np.float32(1.0))
+    r = np.hypot(cx, cy)
+    over_r = r > np.float32(0.485)
+    if np.any(over_r):
+        scale = np.float32(0.485) / r[over_r]
+        cx = cx.copy()
+        cy = cy.copy()
+        cx[over_r] *= scale
+        cy[over_r] *= scale
 
-    hi = np.clip(np.round(f2_safe[..., 0] * np.float32(31.5)), np.float32(0.0), np.float32(31.0))
-    lo = np.clip(np.round(f2_safe[..., 1] * np.float32(31.5)), np.float32(0.0), np.float32(31.0))
+    hi = np.clip(
+        np.round((cx + np.float32(0.5)) * np.float32(31.5)), np.float32(0.0), np.float32(31.0)
+    )
+    lo = np.clip(
+        np.round((cy + np.float32(0.5)) * np.float32(31.5)), np.float32(0.0), np.float32(31.0)
+    )
 
     # 对极端格点做二次圆内校验, 越界格点向圆心 (15.5, 15.5) 回退 1 格
-    fenc = np.stack([hi / np.float32(31.5), lo / np.float32(31.5)], axis=-1) * np.float32(
-        4.0
-    ) - np.float32(2.0)
-    over = np.sum(fenc * fenc, axis=-1) >= np.float32(3.995)
+    fx = hi * np.float32(4.0 / 31.5) - np.float32(2.0)
+    fy = lo * np.float32(4.0 / 31.5) - np.float32(2.0)
+    over = (fx * fx + fy * fy) >= np.float32(3.995)
     if np.any(over):
-        hi = np.where(
-            over, np.where(hi > np.float32(15.5), hi - np.float32(1.0), hi + np.float32(1.0)), hi
-        )
-        lo = np.where(
-            over, np.where(lo > np.float32(15.5), lo - np.float32(1.0), lo + np.float32(1.0)), lo
-        )
+        hi[over] += np.where(hi[over] > np.float32(15.5), np.float32(-1.0), np.float32(1.0))
+        lo[over] += np.where(lo[over] > np.float32(15.5), np.float32(-1.0), np.float32(1.0))
 
-    return ((hi * np.float32(32.0) + lo) / np.float32(1024.0)).astype(np.float32)
+    hi *= np.float32(32.0 / 1024.0)
+    hi += lo * np.float32(1.0 / 1024.0)
+    return hi
 
 
 def decode_lambert_10bit_ue4(alpha):
@@ -274,8 +293,11 @@ def _offline_validate(deltas_ue, normals_ue, pos_canvas, rot_canvas, uv_layout, 
     bmin_arr = np.asarray(options["norm_bmin"], dtype=np.float32)
     bmax_arr = np.asarray(options["norm_bmax"], dtype=np.float32)
 
-    # 1. 复现 Blender 写入 FBX 再导入 UE4 后的实际 UV1 (TexCoord[1])
-    vert_indices = np.arange(num_verts, dtype=np.int32)
+    # 1. 复现 Blender 写入 FBX 再导入 UE4 后的实际 UV1 (超大网格均匀抽样覆盖全部折行)
+    if num_verts > MAX_VALIDATION_VERTICES:
+        vert_indices = np.linspace(0, num_verts - 1, MAX_VALIDATION_VERTICES, dtype=np.int32)
+    else:
+        vert_indices = np.arange(num_verts, dtype=np.int32)
     uv_flat = compute_loop_uvs(vert_indices, num_verts, uv_layout)
     uv1_u = uv_flat[0::2]
     uv1_v_ue = np.float32(1.0) - uv_flat[1::2]
@@ -311,7 +333,12 @@ def _offline_validate(deltas_ue, normals_ue, pos_canvas, rot_canvas, uv_layout, 
         # 模拟 EXR16 半精度往返以便真实反映目标贴图精度
         pos_rgb = sampled_pos[:, :3].astype(np.float16).astype(np.float32)
         dec_delta = pos_rgb if is_hdr else bmin_arr + pos_rgb * (bmax_arr - bmin_arr)
-        err = float(np.abs(dec_delta - deltas_ue[f_idx]).max())
+        gt_delta = (
+            deltas_ue[f_idx, vert_indices]
+            if num_verts > MAX_VALIDATION_VERTICES
+            else deltas_ue[f_idx]
+        )
+        err = float(np.abs(dec_delta - gt_delta).max())
         max_pos_err = max(max_pos_err, err)
 
         if use_compressed_alpha:
@@ -325,11 +352,17 @@ def _offline_validate(deltas_ue, normals_ue, pos_canvas, rot_canvas, uv_layout, 
 
         dec_len = np.linalg.norm(dec_nrm, axis=-1, keepdims=True)
         dec_unit = dec_nrm / np.maximum(dec_len, np.float32(1e-8))
-        dots = np.sum(dec_unit * normals_ue[f_idx], axis=-1)
+        gt_nrm = (
+            normals_ue[f_idx, vert_indices]
+            if num_verts > MAX_VALIDATION_VERTICES
+            else normals_ue[f_idx]
+        )
+        dots = np.sum(dec_unit * gt_nrm, axis=-1)
         min_nrm_dot = min(min_nrm_dot, float(dots.min()))
 
     return {
         "sampled_frames": [f + 1 for f in sample_frames],
+        "sampled_vertices": int(vert_indices.shape[0]),
         "max_position_error_cm": round(max_pos_err, 5),
         "min_normal_dot": round(min_nrm_dot, 5),
         "nan_count": total_nans,
@@ -424,7 +457,7 @@ def _build_metadata_json(config, uv_layout, info, validation):
                     "Support Legacy Parameters and Instancing": use_legacy,
                     "Compressed Normals Are in Position Alpha": use_compressed,
                     "Use Compressed Normals": use_compressed,
-                    "Interframe Interpolation": False,
+                    "Interframe Interpolation": bool(config.interframe_interpolation),
                 },
             }
         },
@@ -438,12 +471,13 @@ def encode(config, captured, uv_layout, *, in_place=True):
     config BakeConfig 烘焙配置
     captured CapturedAnimation 原始采集缓冲
     uv_layout UVLayout 布局契约
-    in_place 兼容接口参数 (UE 坐标转换会生成新 UE 空间缓冲, 不破坏原缓冲)
+    in_place 为 True 时直接原地翻转并缩放 captured 的位移/法线/切线缓冲, 减少峰值内存占用
     返回 EncodedVAT 标准化产物
     """
-    _ = in_place
-    deltas_ue = blender_to_ue_positions(captured.deltas, unit_scale=config.unit_scale)
-    normals_ue = blender_to_ue_vectors(captured.normals)
+    deltas_ue = blender_to_ue_positions(
+        captured.deltas, unit_scale=config.unit_scale, in_place=in_place
+    )
+    normals_ue = blender_to_ue_vectors(captured.normals, in_place=in_place)
     num_verts = deltas_ue.shape[1]
 
     is_hdr = "EXR" in config.image_format.upper()
@@ -465,9 +499,10 @@ def encode(config, captured, uv_layout, *, in_place=True):
         is_hdr=is_hdr,
     )
 
-    # 嵌入 FBX 网格的 Bounds 必须严格包住静止网格本身 (防止被真实顶点撑破小数位)
+    # 嵌入 FBX 网格的 Bounds 必须严格包住静止网格本身 (按实际 FBX 导出单位倍率换算到 UE 厘米)
+    fbx_scale = float(config.fbx_unit_scale)
     if captured.rest_positions is not None:
-        rest_ue = blender_to_ue_positions(captured.rest_positions, unit_scale=100.0)
+        rest_ue = blender_to_ue_positions(captured.rest_positions, unit_scale=fbx_scale)
         rest_min_ue = rest_ue.min(axis=0)
         rest_max_ue = rest_ue.max(axis=0)
         embed_base_min = np.minimum(rest_min_ue, delta_min_ue) if not is_hdr else rest_min_ue
@@ -502,7 +537,14 @@ def encode(config, captured, uv_layout, *, in_place=True):
     scatter_frames_interleaved(pos_canvas, pos_rgb, uv_layout, slice(0, 3))
 
     ext = ".exr" if is_hdr else ".png"
-    pos_filename = f"{config.output_name}_pos{ext}"
+    # 定宽 CustomSize 模式下在贴图名自动附加 _CustomSize 标记, 匹配项目 UE AssetCheck 的非 POT 豁免规范
+    use_custom_tag = (
+        not config.use_single_row
+        and config.target_width is not None
+        and "customsize" not in config.output_name.lower()
+    )
+    tex_prefix = f"{config.output_name}_CustomSize" if use_custom_tag else config.output_name
+    pos_filename = f"{tex_prefix}_pos{ext}"
     rot_filename = None
     rot_canvas = None
     textures = []
@@ -524,15 +566,20 @@ def encode(config, captured, uv_layout, *, in_place=True):
         )
     else:
         tangents_ue = (
-            blender_to_ue_vectors(captured.tangents) if captured.tangents is not None else None
+            blender_to_ue_vectors(captured.tangents, in_place=in_place)
+            if captured.tangents is not None
+            else None
         )
-        quats = build_tbn_quaternions_ue(normals_ue, tangents_ue)
-        quats_tex = quats if is_hdr else quats * np.float32(0.5) + np.float32(0.5)
+        quats = build_tbn_quaternions_ue(normals_ue, tangents_ue, in_place=in_place)
+        if not is_hdr:
+            # LDR 模式下直接原地重映射 [-1, 1] -> [0, 1], 避免分配第二份 (F, V, 4) 缓冲
+            quats *= np.float32(0.5)
+            quats += np.float32(0.5)
 
         rot_canvas = np.zeros((uv_layout.height, uv_layout.width, 4), dtype=np.float32)
-        scatter_frames_interleaved(rot_canvas, quats_tex, uv_layout, slice(0, 4))
+        scatter_frames_interleaved(rot_canvas, quats, uv_layout, slice(0, 4))
 
-        rot_filename = f"{config.output_name}_rot{ext}"
+        rot_filename = f"{tex_prefix}_rot{ext}"
         textures.append(
             TextureArtifact(
                 filename=pos_filename,
@@ -594,8 +641,12 @@ def encode(config, captured, uv_layout, *, in_place=True):
             (bx1, by1 - tri_size_cm, bz1),
         )
         extra["bounds_triangles"] = {
-            "min_tri_bl": tuple(ue_to_blender_point(p, fbx_unit_scale=100.0) for p in min_tri_ue),
-            "max_tri_bl": tuple(ue_to_blender_point(p, fbx_unit_scale=100.0) for p in max_tri_ue),
+            "min_tri_bl": tuple(
+                ue_to_blender_point(p, fbx_unit_scale=fbx_scale) for p in min_tri_ue
+            ),
+            "max_tri_bl": tuple(
+                ue_to_blender_point(p, fbx_unit_scale=fbx_scale) for p in max_tri_ue
+            ),
         }
 
     return EncodedVAT(

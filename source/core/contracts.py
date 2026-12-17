@@ -77,7 +77,10 @@ class BakeConfig:
     export_mesh: bool = True
     clean_mesh: bool = True
     unit_scale: float = 100.0
+    fbx_unit_scale: float = 100.0
     embed_bounds_geo: bool = True
+    target_width: int | None = None
+    interframe_interpolation: bool = True
     custom_attrs: tuple[str, str, str] = ("NONE", "NONE", "NONE")
     animations: tuple[AnimClip, ...] = ()
 

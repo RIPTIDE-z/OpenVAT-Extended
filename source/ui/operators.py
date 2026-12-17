@@ -50,6 +50,7 @@ def _build_bake_config(scene, output_dir, output_name):
         )
         for anim in scene.vat_anim_data
     )
+    use_single_row, target_width = validation.effective_layout_args(settings)
     return BakeConfig(
         output_dir=output_dir,
         output_name=sanitize_output_name(output_name),
@@ -61,12 +62,15 @@ def _build_bake_config(scene, output_dir, output_name):
         normal_mode=validation.effective_normal_mode(settings),
         image_format=settings.image_format,
         no_remap=settings.no_remap,
-        use_single_row=settings.use_single_row,
+        use_single_row=use_single_row,
         mesh_format=settings.mesh_format,
         export_mesh=settings.export_mesh,
         clean_mesh=settings.clean_mesh,
         unit_scale=settings.ue_unit_scale,
+        fbx_unit_scale=100.0 * float(scene.unit_settings.scale_length),
         embed_bounds_geo=settings.ue_embed_bounds_geo,
+        target_width=target_width,
+        interframe_interpolation=settings.ue_interframe_interpolation,
         custom_attrs=(settings.custom_attr_1, settings.custom_attr_2, settings.custom_attr_3),
         animations=clips,
     )
