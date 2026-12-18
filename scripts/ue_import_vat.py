@@ -13,15 +13,33 @@
     print(report["passed"], report["checks"])
 """
 
+import hashlib
 import json
 import math
 import os
-from pathlib import Path
+import re
+import struct
+from pathlib import Path, PureWindowsPath
 
 try:
     import unreal
 except ImportError:
     unreal = None
+
+
+_LEGACY = "Support Legacy Parameters and Instancing"
+_AUTO = "Auto Playback"
+_COMPRESSED = "Use Compressed Normals"
+_ALPHA = "Compressed Normals Are in Position Alpha"
+_SWITCHES = (_LEGACY, _AUTO, _COMPRESSED, _ALPHA, "Interframe Interpolation")
+_TEXTURE_PARAMS = {"position": "Position Texture", "rotation": "Rotation Texture"}
+_OWNER_TAG = "OpenVAT.SourceRole"
+_F32 = struct.Struct("<f")
+
+
+def _f32(value):
+    """在运算边界舍入为着色器单精度, 不依赖 UE 环境之外的数值库"""
+    return _F32.unpack(_F32.pack(value))[0]
 
 
 def decode_ue_vat3_bounds(bound_min, bound_max, tex_height):
@@ -32,16 +50,17 @@ def decode_ue_vat3_bounds(bound_min, bound_max, tex_height):
     tex_height 位置贴图像素高度
     返回 包含 is_hdr、u_pad、v_pad、num_rows、num_frames 的字典
     """
-    bmin = [float(v) * 0.1 for v in bound_min]
-    bmax = [float(v) * 0.1 for v in bound_max]
+    # 必须先舍入输入与常量, 再舍入乘积; 双精度乘法会掩盖 ceil 跳变
+    scale = _f32(0.1)
+    x, y, z = (_f32(_f32(v) * scale) for v in bound_min)
+    max_y = _f32(_f32(bound_max[1]) * scale)
+    v_pad = _f32(1.0 - _f32(math.ceil(x) - x))
+    u_pad = _f32(1.0 - _f32(math.ceil(y) - y))
+    rows_low = round(_f32(_f32(math.ceil(z) - z) * 100.0))
 
-    v_pad = 1.0 - (math.ceil(bmin[0]) - bmin[0])
-    u_pad = 1.0 - (math.ceil(bmin[1]) - bmin[1])
-    rows_low = round((math.ceil(bmin[2]) - bmin[2]) * 100.0)
-
-    frac_max_y = bmax[1] - math.floor(bmax[1])
+    frac_max_y = _f32(max_y - math.floor(max_y))
     is_hdr = frac_max_y >= 0.5
-    code_100 = round(frac_max_y * 100.0)
+    code_100 = round(_f32(frac_max_y * 100.0))
     if (code_100 % 25) < 0.05 or (code_100 % 10) < 0.05:
         hundreds = 0
     else:
@@ -49,7 +68,7 @@ def decode_ue_vat3_bounds(bound_min, bound_max, tex_height):
         hundreds = step - (step // 10)
 
     num_rows = int(rows_low + hundreds * 100)
-    num_frames = round(tex_height * v_pad) / num_rows if num_rows > 0 else float("nan")
+    num_frames = round(_f32(tex_height * v_pad)) / num_rows if num_rows > 0 else float("nan")
     return {
         "is_hdr": is_hdr,
         "u_pad": u_pad,
@@ -57,6 +76,171 @@ def decode_ue_vat3_bounds(bound_min, bound_max, tex_height):
         "num_rows": num_rows,
         "num_frames": num_frames,
     }
+
+
+def _number(value, name):
+    """拒绝 JSON 布尔、NaN、无穷及无法写入 UE float 的数值"""
+    if (
+        type(value) not in (int, float)
+        or not -3.4028234663852886e38 <= value <= 3.4028234663852886e38
+    ):
+        raise ValueError(f"Invalid finite float {name}: {value!r}")
+    return value
+
+
+def _vector(obj, key):
+    value = obj.get(key)
+    if not isinstance(value, list) or len(value) != 3:
+        raise ValueError(f"Expected three numbers for {key}")
+    return [_number(x, key) for x in value]
+
+
+def _bounds(obj, lo, hi):
+    lower, upper = _vector(obj, lo), _vector(obj, hi)
+    if any(_f32(lower[i]) >= _f32(upper[i]) for i in range(3)):
+        raise ValueError(f"Invalid bounds: {lo}, {hi}")
+    return lower, upper
+
+
+def _packed_bounds(manifest):
+    return _bounds(manifest["remap"], "packed_bound_min", "packed_bound_max")
+
+
+def _same_range(actual, expected):
+    # FBox 用中心与半径重构角点, 可有数个单精度舍入单位的误差
+    return all(
+        math.isclose(_f32(actual[i][j]), _f32(expected[i][j]), rel_tol=5e-7, abs_tol=1e-4)
+        for i in range(2)
+        for j in range(3)
+    )
+
+
+def _check_bounds(bounds, manifest):
+    """一并验证帧数与采样误差, 整帧取整正确也不能容忍横向跨像素"""
+    meta = manifest["textures"]["position"]
+    decoded = decode_ue_vat3_bounds(*bounds, meta["height"])
+    valid = (
+        decoded["is_hdr"] is meta["hdr"]
+        and decoded["num_rows"] == meta["num_rows"]
+        and decoded["num_frames"] == manifest["frame_count"]
+        and abs(decoded["u_pad"] - meta["u_pad"]) * meta["width"] < 0.49
+        and abs(decoded["v_pad"] - meta["v_pad"]) * meta["height"] < 0.49
+        and (meta["hdr"] or _same_range(bounds, _packed_bounds(manifest)))
+    )
+    return valid, decoded
+
+
+def _validate_texture(role, tex):
+    if not isinstance(tex, dict):
+        raise ValueError(f"Invalid textures.{role}")
+    for key, limit in (("width", 8192), ("height", 8192), ("num_rows", 1980)):
+        n = tex.get(key)
+        if type(n) is not int or not 1 <= n <= limit:
+            raise ValueError(f"Invalid {role}.{key}: {n!r}")
+    for key, size in (("u_pad", tex["width"]), ("v_pad", tex["height"])):
+        pad = _number(tex.get(key), f"{role}.{key}")
+        # 旧版清单将比例保留六位小数
+        if (
+            not 0 < pad <= 1
+            or round(pad * size) < 1
+            or abs(pad - round(pad * size) / size) > 5.01e-7
+        ):
+            raise ValueError(f"Invalid {role}.{key}: {pad!r}")
+    fmt = tex.get("format")
+    if fmt not in ("PNG8", "PNG16", "EXR16", "EXR32") or tex.get("hdr") is not fmt.startswith(
+        "EXR"
+    ):
+        raise ValueError(f"Inconsistent {role} format/hdr: {fmt!r}")
+    name = tex.get("file")
+    if not isinstance(name, str) or Path(name).suffix.lower() != "." + fmt[:3].lower():
+        raise ValueError(f"Invalid {role} filename for {fmt}: {name!r}")
+
+
+def _validate_texture_roles(textures):
+    if set(textures) not in ({"position"}, {"position", "rotation"}):
+        raise ValueError("Expected position and optional rotation textures")
+    for role, tex in textures.items():
+        _validate_texture(role, tex)
+    pos = textures["position"]
+    rot = textures.get("rotation")
+    if rot is not None:
+        for key in ("width", "height", "num_rows", "u_pad", "v_pad", "format", "hdr"):
+            if pos[key] != rot[key]:
+                raise ValueError(f"Inconsistent rotation.{key}")
+        if rot.get("semantic", "quaternion_xyzw_tbn") != "quaternion_xyzw_tbn":
+            raise ValueError("Invalid rotation semantic")
+    elif pos["format"] == "PNG8":
+        raise ValueError("PNG8 cannot preserve 10-bit compressed normals")
+    alpha = "opaque" if rot is not None else "lambert_10bit_normal"
+    if pos.setdefault("alpha_semantic", alpha) != alpha:
+        raise ValueError("Inconsistent position.alpha_semantic")
+
+
+def _validate_layout(manifest):
+    _validate_texture_roles(manifest["textures"])
+    pos = manifest["textures"]["position"]
+    rows = pos["num_rows"]
+    frames, remainder = divmod(round(pos["height"] * pos["v_pad"]), rows)
+    # 1.0 早期包没有 frame_count, 不能用非整帧或不一致的声明覆盖推导结果
+    count = manifest.setdefault("frame_count", frames)
+    if remainder or frames < 2 or type(count) is not int or count != frames:
+        raise ValueError("Inconsistent frame_count, num_rows or v_pad")
+    if "frame_start" in manifest or "frame_end" in manifest:
+        start, end = manifest.get("frame_start"), manifest.get("frame_end")
+        if type(start) is not int or type(end) is not int or end - start + 1 != count:
+            raise ValueError("Inconsistent frame_start, frame_end or frame_count")
+    vertices = manifest["mesh"].get("vertex_count")
+    if vertices is not None and (
+        type(vertices) is not int
+        or not (rows - 1) * pos["width"] < vertices <= rows * pos["width"]
+        or min(vertices, pos["width"]) != round(pos["u_pad"] * pos["width"])
+    ):
+        raise ValueError("Invalid mesh.vertex_count for texture layout")
+
+
+def _validate_mesh(mesh):
+    name = mesh.get("file")
+    if name is None:
+        raise ValueError("mesh.file is null: no mesh exported; UE import requires an FBX")
+    if not isinstance(name, str) or Path(name).suffix.lower() != ".fbx":
+        raise ValueError("Only FBX meshes are supported")
+    if type(mesh.get("embedded_bounds_geo")) is not bool:
+        raise ValueError("Invalid mesh.embedded_bounds_geo")
+    uv = mesh.get("vat_uv_channel", 1)
+    if (
+        type(uv) is not int
+        or uv != 1
+        or mesh.get("vertex_order", "ascending") != "ascending"
+        or mesh.get("row_layout", "frame_major") != "frame_major"
+    ):
+        raise ValueError("Expected VAT UV1, ascending vertex order and frame_major layout")
+    for key in ("positive_bounds_extension", "negative_bounds_extension"):
+        if key in mesh and min(_vector(mesh, key)) < 0:
+            raise ValueError(f"Negative mesh.{key}")
+
+
+def _validate_preset(manifest):
+    preset = manifest["engine_presets"].get("ue_vat3_sbd")
+    if not isinstance(preset, dict):
+        raise ValueError("Missing ue_vat3_sbd preset")
+    switches = preset.get("static_switches")
+    if not isinstance(switches, dict) or not all(
+        type(switches.get(key)) is bool for key in _SWITCHES
+    ):
+        raise ValueError("Missing or invalid VAT static_switches")
+    compressed = "rotation" not in manifest["textures"]
+    if switches[_COMPRESSED] != compressed or switches[_ALPHA] != compressed:
+        raise ValueError("Normal switches do not match texture roles")
+    if switches[_LEGACY] == manifest["mesh"]["embedded_bounds_geo"]:
+        raise ValueError("Legacy switch does not match mesh.embedded_bounds_geo")
+    if _number(preset.get("Houdini FPS"), "Houdini FPS") <= 0:
+        raise ValueError("Houdini FPS must be positive")
+    _number(preset.get("Display Frame"), "Display Frame")
+    legacy = _bounds(preset, "Bound Min", "Bound Max")
+    if not _check_bounds(_packed_bounds(manifest), manifest)[0]:
+        raise ValueError("Invalid packed bounds: check frame_count, rows, hdr and pixel padding")
+    if switches[_LEGACY] and not _check_bounds(legacy, manifest)[0]:
+        raise ValueError("Legacy bounds disagree with packed bounds")
 
 
 def load_vat_manifest(vat_json_path):
@@ -70,13 +254,16 @@ def load_vat_manifest(vat_json_path):
         raise FileNotFoundError(f"VAT manifest not found: {json_path}")
     manifest = json.loads(json_path.read_text(encoding="utf-8"))
 
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != "1.0":
+        raise ValueError("Expected VAT schema_version '1.0'")
     if manifest.get("protocol") != "houdini_vat3_sbd":
         raise ValueError(f"Unsupported VAT protocol: {manifest.get('protocol')!r}")
     for key in ("mesh", "textures", "remap", "engine_presets"):
-        if key not in manifest:
+        if not isinstance(manifest.get(key), dict):
             raise ValueError(f"Missing required field {key!r} in {json_path}")
-    if "position" not in manifest["textures"]:
-        raise ValueError(f"Missing textures.position entry in {json_path}")
+    _validate_mesh(manifest["mesh"])
+    _validate_layout(manifest)
+    _validate_preset(manifest)
     return manifest, json_path.parent
 
 
@@ -96,22 +283,24 @@ def _notify_asset_changed(asset):
 
 
 def _normalize_content_folder(dest_folder):
-    """校验并标准化 UE Content 目标路径, 强制以 /Game 开头且禁止 .. 路径穿越"""
-    raw = (dest_folder or "").strip().replace("\\", "/")
-    parts = [p for p in raw.split("/") if p]
-    if not parts or parts[0] != "Game" or any(p == ".." for p in parts):
+    """仅接受 /Game 下可直接组成 UE 包名的路径"""
+    raw = (dest_folder or "").strip().replace("\\", "/").rstrip("/")
+    if not re.fullmatch(r"/?Game(?:/[\w-]+)*", raw):
         raise ValueError(
             f"Invalid UE Content destination folder (must be under /Game): {dest_folder!r}"
         )
-    return "/" + "/".join(parts)
+    return "/" + raw.lstrip("/")
 
 
 def _resolve_manifest_file(base_dir, rel_name, label):
     """解析清单中声明的相对文件名, 严格校验其位于清单目录之内以防路径穿越"""
     if not rel_name or not isinstance(rel_name, str):
         raise ValueError(f"Invalid {label} filename in VAT manifest: {rel_name!r}")
+    rel = PureWindowsPath(rel_name)
+    if rel.anchor or ".." in rel.parts or ":" in rel_name:
+        raise ValueError(f"Unsafe {label} path outside manifest directory: {rel_name!r}")
     base_resolved = Path(base_dir).resolve()
-    candidate = (base_resolved / rel_name).resolve()
+    candidate = base_resolved.joinpath(*rel.parts).resolve()
     if base_resolved not in candidate.parents:
         raise ValueError(f"Unsafe {label} path outside manifest directory: {rel_name!r}")
     if not candidate.is_file():
@@ -119,86 +308,256 @@ def _resolve_manifest_file(base_dir, rel_name, label):
     return candidate
 
 
+def _exr_name(stream):
+    buf = bytearray()
+    while len(buf) <= 255:
+        c = stream.read(1)
+        if c == b"\0":
+            return bytes(buf)
+        if not c:
+            break
+        buf.extend(c)
+    raise ValueError("Invalid EXR header")
+
+
+def _exr_info(stream):
+    """只检查 Blender 单层 EXR 的头部, 不解压图像或信任外部指定的块长度"""
+    if stream.read(4) != b"\x76\x2f\x31\x01":
+        raise ValueError("Invalid EXR signature")
+    stream.read(4)
+
+    channels = {}
+    size = None
+    while stream.tell() < 1024 * 1024:
+        name = _exr_name(stream)
+        if not name:
+            break
+        kind = _exr_name(stream)
+        length = struct.unpack("<I", stream.read(4))[0]
+        end = stream.tell() + length
+        if name == b"dataWindow" and kind == b"box2i" and length == 16:
+            x0, y0, x1, y1 = struct.unpack("<iiii", stream.read(16))
+            size = (x1 - x0 + 1, y1 - y0 + 1)
+        elif name == b"channels" and kind == b"chlist" and length <= 4096:
+            while stream.tell() < end:
+                channel = _exr_name(stream)
+                if not channel:
+                    break
+                channels[channel] = struct.unpack("<i12x", stream.read(16))[0]
+        stream.seek(end)
+    return size, channels
+
+
+def _check_source_header(path, meta, role):
+    """防止扩展名、清单位深与实际源文件不符, 尤其是伪装成 PNG16 的 PNG8"""
+    with path.open("rb") as stream:
+        if role == "mesh":
+            header = stream.read(64)
+            if not header.startswith((b"Kaydara FBX Binary  \0\x1a\0", b"; FBX ")):
+                raise ValueError(f"Invalid FBX header: {path}")
+            return
+        alpha = role == "rotation" or meta["alpha_semantic"] != "opaque"
+        expected = (meta["width"], meta["height"])
+        if meta["hdr"]:
+            size, channels = _exr_info(stream)
+            kind = 1 if meta["format"] == "EXR16" else 2
+            required = (b"R", b"G", b"B", b"A") if alpha else (b"R", b"G", b"B")
+            ok = size == expected and all(channels.get(c) == kind for c in required)
+        else:
+            header = stream.read(16)
+            width, height, depth, mode = struct.unpack(">IIBB", stream.read(10))
+            ok = (
+                header == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+                and (width, height) == expected
+                and f"PNG{depth}" == meta["format"]
+                and (mode == 6 or (mode == 2 and not alpha))
+            )
+        if not ok:
+            raise ValueError(f"Texture format, size or channels disagree with manifest: {path}")
+
+
+def _verify_batch(manifest, files):
+    """新版清单按批次核对源文件, 避免混用尺寸一致的不同动画或旧模型"""
+    if "_openvat" not in manifest:
+        return
+    record = manifest["_openvat"]
+    hashes = record.get("files") if isinstance(record, dict) else None
+    if not isinstance(hashes, dict) or set(hashes) != {path.name for path in files.values()}:
+        raise ValueError("VAT batch file list does not match manifest")
+    # 编辑器 Python 3.7 无 hashlib.file_digest
+    for path in files.values():
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != hashes[path.name]:
+            raise ValueError(f"VAT batch checksum mismatch: {path.name}")
+
+
+def _source_files(manifest, base_dir):
+    files = {}
+    for role, data in (("mesh", manifest["mesh"]), *manifest["textures"].items()):
+        if not re.fullmatch(r"[\w-]+", PureWindowsPath(data["file"]).stem):
+            raise ValueError(f"Invalid UE asset name for {role}: {data['file']}")
+        path = _resolve_manifest_file(base_dir, data["file"], role)
+        if path in files.values() or path.suffix.lower() != Path(data["file"]).suffix.lower():
+            raise ValueError(f"Invalid or duplicate {role} source: {path}")
+        try:
+            _check_source_header(path, data, role)
+        except struct.error as exc:
+            raise ValueError(f"Truncated texture header: {path}") from exc
+        files[role] = path
+    _verify_batch(manifest, files)
+    return files
+
+
+def _matches_path(path, package):
+    """UE 的任务结果可能使用包名或完整对象名, 拒绝同包子对象与重定向"""
+    return str(path) in (package, package + "." + package.rsplit("/", 1)[-1])
+
+
+def _require_asset(asset, package, expected_type):
+    if not isinstance(asset, expected_type) or not _matches_path(asset.get_path_name(), package):
+        raise RuntimeError(f"Wrong asset type or path for {package}: {asset!r}")
+    return asset
+
+
+def _asset_targets(files, folder, parent, source):
+    """先建立所有目标, 检查大小写冲突、类型及归属后才允许修改 Content"""
+    names = {"mesh": ("SM_" + files["mesh"].stem, unreal.StaticMesh)}
+    for role, path in files.items():
+        if role != "mesh":
+            names[role] = ("T_" + path.stem, unreal.Texture2D)
+    if parent is not None:
+        names["mi"] = ("MI_" + files["mesh"].stem, unreal.MaterialInstanceConstant)
+    library = unreal.EditorAssetLibrary
+    if not all(
+        callable(getattr(library, k, None)) for k in ("get_metadata_tag", "set_metadata_tag")
+    ):
+        raise RuntimeError("UNVERIFIED: missing UE asset ownership metadata API")
+    targets = {}
+    seen = set()
+    for role, (name, cls) in names.items():
+        package = folder + "/" + name
+        if not re.fullmatch(r"[\w-]+", name) or package.casefold() in seen or len(package) >= 1024:
+            raise ValueError(f"Invalid or duplicate UE asset name: {package}")
+        seen.add(package.casefold())
+        # 同一清单的不同角色也不能复用同一资产
+        owner = f"{source}|{role}"
+        existing = None
+        if library.does_asset_exist(package):
+            existing = _require_asset(library.load_asset(package), package, cls)
+            if existing == parent or library.get_metadata_tag(existing, _OWNER_TAG) != owner:
+                raise FileExistsError(
+                    f"Refusing to replace asset not owned by this VAT role: {package}"
+                )
+        targets[role] = {"package": package, "owner": owner, "existing": existing}
+    return targets
+
+
+class _ImportCancelled(Exception):
+    """仅用于用户主动取消, 不吞掉引擎和文件系统中断"""
+
+
+def _authorize_overwrite(targets, overwrite, confirm):
+    conflicts = [target["package"] for target in targets.values() if target["existing"] is not None]
+    if conflicts and not overwrite:
+        if confirm is None:
+            raise FileExistsError(
+                "Set overwrite=True to replace matching VAT assets: " + ", ".join(conflicts)
+            )
+        if confirm(conflicts) is not True:
+            raise _ImportCancelled("VAT overwrite cancelled")
+
+
 def _ensure_content_folder(dest_folder):
     """标准化并确保目标 Content 文件夹已存在"""
     folder = _normalize_content_folder(dest_folder)
     if not unreal.EditorAssetLibrary.does_directory_exist(folder):
-        unreal.EditorAssetLibrary.make_directory(folder)
+        if not unreal.EditorAssetLibrary.make_directory(folder):
+            raise RuntimeError(f"Failed to create Content folder: {folder}")
     return folder
 
 
-def _run_import_task(source_file, dest_folder, dest_name, options=None):
-    """执行单条 Unreal AssetImportTask 并返回导入后的资产对象"""
+def _run_import_task(source_file, target, expected_type, options=None):
+    """只接受当前任务明确报告的目标, 空结果绝不回退加载旧包"""
+    package = target["package"]
+    dest_folder, dest_name = package.rsplit("/", 1)
     task = unreal.AssetImportTask()
     task.filename = str(source_file)
     task.destination_path = dest_folder
     task.destination_name = dest_name
     task.automated = True
-    task.replace_existing = True
-    task.replace_existing_settings = True
+    task.replace_existing = target["existing"] is not None
+    task.replace_existing_settings = task.replace_existing
     task.save = False
     if options is not None:
         task.options = options
 
     unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
-    asset_path = f"{dest_folder}/{dest_name}"
-    asset = unreal.EditorAssetLibrary.load_asset(asset_path)
-    if asset is None and task.imported_object_paths:
-        asset = unreal.EditorAssetLibrary.load_asset(task.imported_object_paths[0])
-    if asset is None:
-        raise RuntimeError(f"Failed to import asset from {source_file} to {asset_path}")
-    return asset
+    objects = list(task.get_objects() or ()) if hasattr(task, "get_objects") else []
+    paths = list(getattr(task, "imported_object_paths", ()) or ())
+    if not (paths or objects) or any(not _matches_path(p, package) for p in paths):
+        raise RuntimeError(f"Unexpected import results for {package}: {paths!r}")
+    if objects:
+        if len(objects) != 1:
+            raise RuntimeError(f"Unexpected imported objects for {package}: {objects!r}")
+        asset = objects[0]
+    else:
+        asset = unreal.EditorAssetLibrary.load_asset(str(paths[0]))
+    return _require_asset(asset, package, expected_type)
+
+
+_BUILD_SETTINGS = {
+    "use_full_precision_u_vs": True,
+    "use_high_precision_tangent_basis": True,
+    "generate_lightmap_u_vs": False,
+    "remove_degenerates": False,
+    "recompute_normals": False,
+    "recompute_tangents": False,
+}
+
+
+def _mesh_api(method):
+    """部分 UE5 版本仅迁移了部分接口, 逐方法兼容 UE4 编辑器库"""
+    if hasattr(unreal, "StaticMeshEditorSubsystem") and hasattr(unreal, "get_editor_subsystem"):
+        api = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+        if hasattr(api, method):
+            return getattr(api, method)
+    return getattr(getattr(unreal, "EditorStaticMeshLibrary", None), method, None)
+
+
+def _bounds_extensions(mesh_meta, is_hdr):
+    """内嵌 HDR 向外对齐到 10 cm, 内嵌 LDR 禁止改变实际重映射区间"""
+    extensions = {}
+    for key in ("positive_bounds_extension", "negative_bounds_extension"):
+        values = mesh_meta.get(key, (0, 0, 0))
+        if mesh_meta["embedded_bounds_geo"]:
+            values = [math.ceil(v / 10.0) * 10.0 for v in values] if is_hdr else (0, 0, 0)
+        extensions[key] = tuple(_f32(v) for v in values)
+    return extensions
 
 
 def _configure_static_mesh(mesh_asset, mesh_meta, *, is_hdr=True):
     """按 SideFXLabs VAT 3.0 规范配置静态网格高精度 UV、禁用退化清理与 Bounds 扩展"""
-    lod_settings = None
-    use_ue5_subsys = hasattr(unreal, "StaticMeshEditorSubsystem")
-    if use_ue5_subsys:
-        subsys = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
-        lod_settings = subsys.get_lod_build_settings(mesh_asset, 0)
-    elif hasattr(unreal, "EditorStaticMeshLibrary"):
-        lod_settings = unreal.EditorStaticMeshLibrary.get_lod_build_settings(mesh_asset, 0)
+    getter = _mesh_api("get_lod_build_settings")
+    setter = _mesh_api("set_lod_build_settings")
+    lod_settings = getter(mesh_asset, 0) if getter and setter else None
 
     if lod_settings is not None:
-        _try_set_editor_property(lod_settings, "use_full_precision_u_vs", True)
+        for name, value in _BUILD_SETTINGS.items():
+            lod_settings.set_editor_property(name, value)
+        # 该兼容开关在 UE4 不存在, 开启全精度 UV 后无需半精度截断
         _try_set_editor_property(lod_settings, "use_backwards_compatible_f16_trunc_u_vs", False)
-        _try_set_editor_property(lod_settings, "use_high_precision_tangent_basis", True)
-        _try_set_editor_property(lod_settings, "generate_lightmap_u_vs", False)
-        _try_set_editor_property(lod_settings, "remove_degenerates", False)
-        _try_set_editor_property(lod_settings, "recompute_normals", False)
-        _try_set_editor_property(lod_settings, "recompute_tangents", False)
-        if use_ue5_subsys:
-            subsys.set_lod_build_settings(mesh_asset, 0, lod_settings)
-        else:
-            unreal.EditorStaticMeshLibrary.set_lod_build_settings(mesh_asset, 0, lod_settings)
+        if setter(mesh_asset, 0, lod_settings) is False:
+            raise RuntimeError("Failed to set LOD0 build settings")
 
-    pos_ext = [float(v) for v in mesh_meta.get("positive_bounds_extension", [0.0, 0.0, 0.0])]
-    neg_ext = [float(v) for v in mesh_meta.get("negative_bounds_extension", [0.0, 0.0, 0.0])]
-    embedded = bool(mesh_meta.get("embedded_bounds_geo", False))
-    if embedded and is_hdr:
-        # HDR 内嵌 Bounds 模式下向上对齐到 10 cm 整数倍, 既防视锥剔除又绝不破坏小数位元数据
-        pos_ext = [math.ceil(max(0.0, v) / 10.0) * 10.0 for v in pos_ext]
-        neg_ext = [math.ceil(max(0.0, v) / 10.0) * 10.0 for v in neg_ext]
-    elif embedded and not is_hdr:
-        # LDR 内嵌 Bounds 模式下 LocalObjectBounds 直接参与位移重映射, 禁止叠加额外扩展量
-        pos_ext = [0.0, 0.0, 0.0]
-        neg_ext = [0.0, 0.0, 0.0]
-
-    _try_set_editor_property(
-        mesh_asset,
-        "positive_bounds_extension",
-        unreal.Vector(pos_ext[0], pos_ext[1], pos_ext[2]),
-    )
-    _try_set_editor_property(
-        mesh_asset,
-        "negative_bounds_extension",
-        unreal.Vector(neg_ext[0], neg_ext[1], neg_ext[2]),
-    )
+    for key, values in _bounds_extensions(mesh_meta, is_hdr).items():
+        mesh_asset.set_editor_property(key, unreal.Vector(*values))
     _notify_asset_changed(mesh_asset)
 
 
-def _import_vat_mesh(fbx_path, dest_folder, asset_name, mesh_meta, *, is_hdr=True):
+def _import_vat_mesh(fbx_path, target, mesh_meta, *, is_hdr=True):
     """导入静态代理 FBX 并应用 VAT 3.0 静态网格构建选项"""
     ui = unreal.FbxImportUI()
     ui.import_mesh = True
@@ -212,248 +571,351 @@ def _import_vat_mesh(fbx_path, dest_folder, asset_name, mesh_meta, *, is_hdr=Tru
     sm_data.generate_lightmap_u_vs = False
     sm_data.remove_degenerates = False
     # 关闭 Convert Scene 使 Blender 导出的 FBX 按精确 (x, -y, z) * 100 落入 UE 左手 Z-up 空间
-    _try_set_editor_property(sm_data, "convert_scene", False)
+    sm_data.set_editor_property("convert_scene", False)
     _try_set_editor_property(sm_data, "auto_generate_collision", False)
     sm_data.normal_import_method = unreal.FBXNormalImportMethod.FBXNIM_IMPORT_NORMALS_AND_TANGENTS
 
-    mesh_asset = _run_import_task(fbx_path, dest_folder, asset_name, options=ui)
+    mesh_asset = _run_import_task(fbx_path, target, unreal.StaticMesh, options=ui)
     _configure_static_mesh(mesh_asset, mesh_meta, is_hdr=is_hdr)
     return mesh_asset
 
 
-def _import_vat_texture(tex_path, dest_folder, asset_name, tex_meta):
-    """导入位置或四元数贴图并强制关闭 sRGB、Mipmap、压缩滤波及流送"""
-    tex_asset = _run_import_task(tex_path, dest_folder, asset_name)
-    is_hdr = bool(tex_meta.get("hdr", True))
-
-    tex_asset.set_editor_property("srgb", False)
-    tex_asset.set_editor_property("filter", unreal.TextureFilter.TF_NEAREST)
-    tex_asset.set_editor_property("mip_gen_settings", unreal.TextureMipGenSettings.TMGS_NO_MIPMAPS)
-    tex_asset.set_editor_property("address_x", unreal.TextureAddress.TA_CLAMP)
-    tex_asset.set_editor_property("address_y", unreal.TextureAddress.TA_CLAMP)
-    tex_asset.set_editor_property("never_stream", True)
-    tex_asset.set_editor_property("compression_no_alpha", False)
-    tex_asset.set_editor_property("defer_compression", False)
-
+def _texture_settings(tex_meta):
+    # 8 位向量位移格式会破坏 PNG16 的 10 位压缩法线, 改用半浮点存储, 仍按 LDR 解码
     comp = (
         unreal.TextureCompressionSettings.TC_HDR
-        if is_hdr
+        if tex_meta["hdr"] or tex_meta.get("alpha_semantic") == "lambert_10bit_normal"
         else unreal.TextureCompressionSettings.TC_VECTOR_DISPLACEMENTMAP
     )
-    tex_asset.set_editor_property("compression_settings", comp)
+    return {
+        "srgb": False,
+        "filter": unreal.TextureFilter.TF_NEAREST,
+        "mip_gen_settings": unreal.TextureMipGenSettings.TMGS_NO_MIPMAPS,
+        "address_x": unreal.TextureAddress.TA_CLAMP,
+        "address_y": unreal.TextureAddress.TA_CLAMP,
+        "never_stream": True,
+        "compression_no_alpha": False,
+        "defer_compression": False,
+        "compression_settings": comp,
+    }
+
+
+def _import_vat_texture(tex_path, target, tex_meta):
+    """导入位置或四元数贴图并强制关闭 sRGB、Mipmap、压缩滤波及流送"""
+    tex_asset = _run_import_task(tex_path, target, unreal.Texture2D)
+    for name, value in _texture_settings(tex_meta).items():
+        tex_asset.set_editor_property(name, value)
     _notify_asset_changed(tex_asset)
     return tex_asset
 
 
-def _apply_mi_parameters(mi_asset, parent_mat, preset, textures_map, overrides):
-    """向材质实例写入贴图、标量与静态开关参数 (仅对父材质实际暴露的参数名生效)"""
-    mel = unreal.MaterialEditingLibrary
-    # UE4 Python 返回的是 unreal.Name 对象集合, 必须转 str 才能与 Python 字符串参数名匹配
-    valid_scalars = {str(n) for n in mel.get_scalar_parameter_names(parent_mat)}
-    valid_textures = {str(n) for n in mel.get_texture_parameter_names(parent_mat)}
-    valid_switches = (
-        {str(n) for n in mel.get_static_switch_parameter_names(parent_mat)}
-        if hasattr(mel, "get_static_switch_parameter_names")
-        else set()
-    )
-
-    for param_name, role in (("Position Texture", "position"), ("Rotation Texture", "rotation")):
-        tex_obj = textures_map.get(role)
-        if tex_obj is not None and param_name in valid_textures:
-            mel.set_material_instance_texture_parameter_value(mi_asset, param_name, tex_obj)
-
-    bmin = preset.get("Bound Min", [0.0, 0.0, 0.0])
-    bmax = preset.get("Bound Max", [0.0, 0.0, 0.0])
-    speed = overrides.get("playback_speed")
-    scalar_bindings = {
-        "Houdini FPS": float(preset.get("Houdini FPS", 30.0)),
-        "Display Frame": float(preset.get("Display Frame", 1.0)),
-        "Playback Speed": float(1.0 if speed is None else speed),
-        "Bound Min X": float(bmin[0]),
-        "Bound Min Y": float(bmin[1]),
-        "Bound Min Z": float(bmin[2]),
-        "Bound Max X": float(bmax[0]),
-        "Bound Max Y": float(bmax[1]),
-        "Bound Max Z": float(bmax[2]),
+def _material_parameters(manifest, legacy, auto, speed):
+    """预检、写入及回读共用一份参数, 保持清单默认开关与显式覆盖的区别"""
+    preset = manifest["engine_presets"]["ue_vat3_sbd"]
+    switches = {key: preset["static_switches"][key] for key in _SWITCHES}
+    for key, flag in ((_LEGACY, legacy), (_AUTO, auto)):
+        if flag is not None:
+            if type(flag) is not bool:
+                raise ValueError(f"{key} override must be bool or None")
+            switches[key] = flag
+    if switches[_LEGACY]:
+        if not _check_bounds((preset["Bound Min"], preset["Bound Max"]), manifest)[0]:
+            raise ValueError("Legacy override changes the encoded bounds or LDR remap range")
+    elif not manifest["mesh"]["embedded_bounds_geo"]:
+        raise ValueError("Cannot disable Legacy without embedded bounds")
+    scalars = {
+        "Houdini FPS": preset["Houdini FPS"],
+        "Display Frame": preset["Display Frame"],
+        "Playback Speed": _number(speed if speed is not None else 1.0, "Playback Speed"),
     }
-    for param_name, val in scalar_bindings.items():
-        if param_name in valid_scalars:
-            mel.set_material_instance_scalar_parameter_value(mi_asset, param_name, val)
-
-    switches = dict(preset.get("static_switches", {}))
-    if overrides.get("use_legacy_bounds") is not None:
-        switches["Support Legacy Parameters and Instancing"] = bool(overrides["use_legacy_bounds"])
-    if overrides.get("auto_playback") is not None:
-        switches["Auto Playback"] = bool(overrides["auto_playback"])
-
-    if hasattr(mel, "set_material_instance_static_switch_parameter_value"):
-        for switch_name, flag in switches.items():
-            if switch_name in valid_switches:
-                mel.set_material_instance_static_switch_parameter_value(
-                    mi_asset, switch_name, bool(flag)
-                )
+    for key in ("Bound Min", "Bound Max"):
+        for i, axis in enumerate("XYZ"):
+            scalars[f"{key} {axis}"] = preset[key][i]
+    return {
+        "scalar": {k: _f32(v) for k, v in scalars.items()},
+        "static_switch": switches,
+        "texture": {_TEXTURE_PARAMS[role]: role for role in manifest["textures"]},
+    }
 
 
-def _create_or_update_material_instance(
-    dest_folder,
-    mi_name,
-    parent_material_path,
-    preset,
-    textures_map,
-    *,
-    use_legacy_bounds=None,
-    auto_playback=None,
-    playback_speed=1.0,
-):
-    """基于指定父材质创建或更新 MaterialInstanceConstant, 绝不修改父材质本身"""
-    parent_mat = unreal.EditorAssetLibrary.load_asset(parent_material_path)
-    if parent_mat is None:
-        raise FileNotFoundError(f"Parent material not found: {parent_material_path}")
+def _preflight_parent(path, parameters):
+    """写入前确认父级资产及暴露的真实参数, UE Name 集合需转 str"""
+    package = path.split(".")[0]
+    if not re.fullmatch(r"/[\w-]+(?:/[\w-]+)+", package) or not _matches_path(path, package):
+        raise ValueError(f"Invalid parent material path: {path}")
+    parent = unreal.EditorAssetLibrary.load_asset(package)
+    if parent is None:
+        raise FileNotFoundError(f"Parent material not found: {path}")
+    _require_asset(parent, package, (unreal.Material, unreal.MaterialInstanceConstant))
+    mel = unreal.MaterialEditingLibrary
+    for kind, params in parameters.items():
+        names = getattr(mel, f"get_{kind}_parameter_names", None)
+        setter = getattr(mel, f"set_material_instance_{kind}_parameter_value", None)
+        if not names or not setter:
+            raise RuntimeError(f"UNVERIFIED: missing UE {kind} parameter API")
+        exposed = {str(n) for n in names(parent)}
+        missing = set(params) - exposed
+        # 不使用 Legacy 时允许纯嵌入材质省略六个边界标量
+        if kind == "scalar" and not parameters["static_switch"][_LEGACY]:
+            for key in list(missing):
+                if key.startswith("Bound "):
+                    del params[key]
+                    missing.remove(key)
+        if missing:
+            raise ValueError(f"Parent material missing {kind} parameters: {sorted(missing)}")
+    return parent
 
-    mi_path = f"{dest_folder}/{mi_name}"
-    mi_asset = (
-        unreal.EditorAssetLibrary.load_asset(mi_path)
-        if unreal.EditorAssetLibrary.does_asset_exist(mi_path)
-        else None
-    )
-    if mi_asset is None:
-        factory = unreal.MaterialInstanceConstantFactoryNew()
-        mi_asset = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
-            mi_name, dest_folder, unreal.MaterialInstanceConstant, factory
+
+def _check_parent_chain(parent, target):
+    """重导时拒绝把目标实例自身或其派生实例设为父级"""
+    seen = {target["package"].casefold()}
+    while isinstance(parent, unreal.MaterialInstanceConstant):
+        package = parent.get_path_name().split(".")[0].casefold()
+        if package in seen:
+            raise ValueError(f"Material parent cycle: {package}")
+        seen.add(package)
+        parent = parent.get_editor_property("parent")
+    if not isinstance(parent, unreal.Material):
+        raise ValueError("Invalid material parent chain")
+
+
+def _texture_override_name(value):
+    info = value.get_editor_property("parameter_info")
+    return str(info.get_editor_property("name"))
+
+
+def _remove_rotation_override(mi):
+    # 双图切到单图时只移除旧 Rotation 覆盖, 保留其他自定义参数和原贴图资产
+    overrides = list(mi.get_editor_property("texture_parameter_values"))
+    kept = [v for v in overrides if _texture_override_name(v) != _TEXTURE_PARAMS["rotation"]]
+    if len(kept) != len(overrides):
+        mi.set_editor_property("texture_parameter_values", kept)
+
+
+def _create_or_update_material_instance(target, parent, parameters, assets):
+    """仅操作预检通过的目标实例, 检查创建结果后才能写参数"""
+    mi = target["existing"]
+    package = target["package"]
+    if mi is None:
+        folder, name = package.rsplit("/", 1)
+        mi = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+            name,
+            folder,
+            unreal.MaterialInstanceConstant,
+            unreal.MaterialInstanceConstantFactoryNew(),
         )
+        _require_asset(mi, package, unreal.MaterialInstanceConstant)
+    elif "rotation" not in assets:
+        _remove_rotation_override(mi)
 
     mel = unreal.MaterialEditingLibrary
-    mel.set_material_instance_parent(mi_asset, parent_mat)
-    _apply_mi_parameters(
-        mi_asset,
-        parent_mat,
-        preset,
-        textures_map,
-        {
-            "use_legacy_bounds": use_legacy_bounds,
-            "auto_playback": auto_playback,
-            "playback_speed": playback_speed,
-        },
-    )
-    mel.update_material_instance(mi_asset)
-    _notify_asset_changed(mi_asset)
-    return mi_asset
+    if mel.set_material_instance_parent(mi, parent) is False:
+        raise RuntimeError(f"Cannot set parent material: {package}")
+    for kind, bindings in parameters.items():
+        setter = getattr(mel, f"set_material_instance_{kind}_parameter_value")
+        for name, value in bindings.items():
+            if setter(mi, name, assets[value] if kind == "texture" else value) is False:
+                raise RuntimeError(f"Failed to set material parameter {name}")
+    mel.update_material_instance(mi)
+    _notify_asset_changed(mi)
+    return mi
 
 
-def _run_in_editor_checks(
-    mesh_asset, textures_map, mi_asset, manifest, *, expect_legacy, assign_material=True
-):
-    """在 UE 编辑器内对已导入的网格、贴图和材质实例执行自动验收检查"""
+def _record(checks, name, passed, detail):
+    status = "UNVERIFIED" if passed is None else ("PASS" if passed else "FAIL")
+    checks.append({"name": name, "passed": bool(passed), "status": status, "detail": str(detail)})
+
+
+def _verify(checks, name, read, expected):
+    """读取失败与值不匹配分别报告, 二者均不得放行保存"""
+    try:
+        value = read()
+        if value is None:
+            raise RuntimeError("UE returned no value")
+        ok = expected(value) if callable(expected) else value == expected
+        detail = repr(value) if callable(expected) else f"actual={value!r}, expected={expected!r}"
+        _record(checks, name, ok, detail)
+        return value
+    except Exception as exc:
+        _record(checks, name, None, exc)
+        return None
+
+
+def _texture_size(texture):
+    if hasattr(texture, "blueprint_get_size_x"):
+        return texture.blueprint_get_size_x(), texture.blueprint_get_size_y()
+    return texture.get_size_x(), texture.get_size_y()
+
+
+def _read_properties(asset, names):
+    return {key: asset.get_editor_property(key) for key in names}
+
+
+def _read_mesh(mesh, method):
+    getter = _mesh_api(method)
+    if getter is None:
+        raise RuntimeError(f"UE API missing: {method}")
+    return getter(mesh, 0)
+
+
+def _slot_count(mesh):
+    if hasattr(mesh, "get_num_materials"):
+        return mesh.get_num_materials()
+    return len(mesh.get_editor_property("static_materials"))
+
+
+def _verify_material(checks, assets, parent, parameters, assign):
+    mi, mesh = assets["mi"], assets["mesh"]
+    _verify(checks, "mi_parent", lambda: mi.get_editor_property("parent"), parent)
+    scalars = {}
+    for kind, bindings in parameters.items():
+        method = f"get_material_instance_{kind}_parameter_value"
+        for name, value in bindings.items():
+            expected = assets[value] if kind == "texture" else value
+            actual = _verify(
+                checks,
+                f"mi_{kind}_{name}",
+                lambda k=method, n=name: getattr(unreal.MaterialEditingLibrary, k)(mi, n),
+                expected,
+            )
+            if kind == "scalar" and actual is not None:
+                scalars[name] = actual
+    if "rotation" not in assets:
+        _verify(
+            checks,
+            "mi_no_rotation_override",
+            lambda: [
+                _texture_override_name(v)
+                for v in mi.get_editor_property("texture_parameter_values")
+            ],
+            lambda names: _TEXTURE_PARAMS["rotation"] not in names,
+        )
+    if assign:
+        _verify(
+            checks,
+            "mesh_material_assigned",
+            lambda: [mesh.get_material(i) for i in range(_slot_count(mesh))],
+            lambda slots: bool(slots) and all(material == mi for material in slots),
+        )
+    return scalars
+
+
+def _verify_bounds(checks, mesh, manifest, legacy, scalars):
+    """Legacy 仅从已写入的 MI 读回, 严禁用清单期望值自证"""
+    name = "legacy_bounds_decode" if legacy else "mesh_embedded_bounds_decode"
+    try:
+        if legacy:
+            if not scalars:
+                raise RuntimeError("Legacy requires material instance scalar readback")
+            bounds = [
+                [scalars[f"{key} {axis}"] for axis in "XYZ"] for key in ("Bound Min", "Bound Max")
+            ]
+        else:
+            bbox = mesh.get_bounding_box()
+            bounds = [(p.x, p.y, p.z) for p in (bbox.min, bbox.max)]
+        ok, decoded = _check_bounds(bounds, manifest)
+        _record(checks, name, ok, f"actual bounds={bounds}, decoded={decoded}")
+        return decoded
+    except Exception as exc:
+        _record(checks, name, None, exc)
+        return None
+
+
+def _run_in_editor_checks(assets, manifest, parent, parameters, assign):
+    """读取引擎最终状态, 不假定属性写入成功或 UE4/5 接口一定存在"""
     checks = []
-
-    def record(name, ok, detail):
-        checks.append({"name": name, "passed": bool(ok), "detail": detail})
-
-    # 1. 校验贴图设置 (No sRGB / Nearest / NoMipmaps / Clamp / NeverStream / Alpha)
-    for role, tex in textures_map.items():
-        if tex is None:
-            continue
-        ok = (
-            not tex.get_editor_property("srgb")
-            and tex.get_editor_property("filter") == unreal.TextureFilter.TF_NEAREST
-            and tex.get_editor_property("mip_gen_settings")
-            == unreal.TextureMipGenSettings.TMGS_NO_MIPMAPS
-            and tex.get_editor_property("never_stream") is True
-            and tex.get_editor_property("compression_no_alpha") is False
-        )
-        record(
+    for role, meta in manifest["textures"].items():
+        texture = assets[role]
+        settings = _texture_settings(meta)
+        _verify(
+            checks,
             f"texture_{role}_settings",
-            ok,
-            f"srgb={tex.get_editor_property('srgb')}, "
-            f"filter={tex.get_editor_property('filter')}, "
-            f"comp={tex.get_editor_property('compression_settings')}",
+            lambda t=texture, s=settings: _read_properties(t, s),
+            settings,
         )
-
-    # 2. 校验 UV 通道数 >= 2 (确保存在 UV1 供 TexCoord[1] 采样)
-    num_uvs = (
-        unreal.EditorStaticMeshLibrary.get_num_uv_channels(mesh_asset, 0)
-        if hasattr(unreal, "EditorStaticMeshLibrary")
-        else 2
+        _verify(
+            checks,
+            f"texture_{role}_size",
+            lambda t=texture: _texture_size(t),
+            (meta["width"], meta["height"]),
+        )
+    mesh = assets["mesh"]
+    _verify(
+        checks, "mesh_has_uv1", lambda: _read_mesh(mesh, "get_num_uv_channels"), lambda n: n >= 2
     )
-    record("mesh_has_uv1", num_uvs >= 2, f"num_uv_channels={num_uvs}")
+    _verify(
+        checks,
+        "mesh_build_settings",
+        lambda: _read_properties(_read_mesh(mesh, "get_lod_build_settings"), _BUILD_SETTINGS),
+        _BUILD_SETTINGS,
+    )
+    extensions = _bounds_extensions(manifest["mesh"], manifest["textures"]["position"]["hdr"])
+    _verify(
+        checks,
+        "mesh_bounds_extensions",
+        lambda: {k: (v.x, v.y, v.z) for k, v in _read_properties(mesh, extensions).items()},
+        extensions,
+    )
+    scalars = (
+        _verify_material(checks, assets, parent, parameters, assign) if parent is not None else {}
+    )
+    # 仅导入模型和贴图时不存在可回读的 Legacy 标量, 不将清单值冒充引擎实测
+    legacy = parameters["static_switch"][_LEGACY]
+    decoded = (
+        None
+        if parent is None and legacy
+        else _verify_bounds(checks, mesh, manifest, legacy, scalars)
+    )
+    return checks, decoded
 
-    # 3. 校验 StaticMesh 的 LocalObjectBounds 能否按 UE4 HLSL 精准解出帧数、折行数与 U/V_pad
-    pos_meta = manifest["textures"]["position"]
-    expected_rows = int(pos_meta["num_rows"])
-    expected_u_pad = float(pos_meta["u_pad"])
-    expected_v_pad = float(pos_meta["v_pad"])
-    expected_frames = round(int(pos_meta["height"]) * expected_v_pad) / expected_rows
-    expected_hdr = bool(pos_meta["hdr"])
 
-    decoded_bounds = None
-    if not expect_legacy:
-        bbox = mesh_asset.get_bounding_box()
-        bmin = (bbox.min.x, bbox.min.y, bbox.min.z)
-        bmax = (bbox.max.x, bbox.max.y, bbox.max.z)
-        decoded_bounds = decode_ue_vat3_bounds(bmin, bmax, int(pos_meta["height"]))
-        bounds_ok = (
-            decoded_bounds["is_hdr"] is expected_hdr
-            and decoded_bounds["num_rows"] == expected_rows
-            and abs(decoded_bounds["num_frames"] - expected_frames) < 1e-2
-            and abs(decoded_bounds["u_pad"] - expected_u_pad) < 1e-2
-            and abs(decoded_bounds["v_pad"] - expected_v_pad) < 1e-2
-        )
-        record(
-            "mesh_embedded_bounds_decode",
-            bounds_ok,
-            f"decoded={decoded_bounds}, expected=(hdr={expected_hdr}, rows={expected_rows}, "
-            f"frames={expected_frames}, u_pad={expected_u_pad}, v_pad={expected_v_pad})",
-        )
-    else:
-        preset = manifest["engine_presets"]["ue_vat3_sbd"]
-        decoded_bounds = decode_ue_vat3_bounds(
-            preset["Bound Min"], preset["Bound Max"], int(pos_meta["height"])
-        )
-        bounds_ok = (
-            decoded_bounds["is_hdr"] is expected_hdr
-            and decoded_bounds["num_rows"] == expected_rows
-            and abs(decoded_bounds["num_frames"] - expected_frames) < 1e-2
-            and abs(decoded_bounds["u_pad"] - expected_u_pad) < 1e-2
-            and abs(decoded_bounds["v_pad"] - expected_v_pad) < 1e-2
-        )
-        record("legacy_bounds_decode", bounds_ok, f"decoded={decoded_bounds}")
+def _save_checked_assets(paths, checks, save_assets):
+    """UE 保存非原子操作, 逐个记录结果, 不删除或回滚用户资产"""
+    results = {}
+    if not save_assets:
+        return "not_requested", results
+    if not all(check["passed"] for check in checks):
+        return "skipped", results
+    for path in paths:
+        try:
+            ok = unreal.EditorAssetLibrary.save_asset(path, only_if_is_dirty=False) is True
+            detail = f"save_asset({path}) = {ok}"
+        except Exception as exc:
+            ok, detail = False, f"{path}: {exc}"
+        results[path] = ok
+        _record(checks, f"save_{path}", ok, detail)
+    if all(results.values()):
+        return "saved", results
+    return ("partial" if any(results.values()) else "failed"), results
 
-    # 4. 校验材质实例已绑定父材质、贴图并赋给静态网格 0 号槽
-    if mi_asset is not None:
-        mel = unreal.MaterialEditingLibrary
-        pos_bound = mel.get_material_instance_texture_parameter_value(mi_asset, "Position Texture")
-        record(
-            "mi_position_texture_bound",
-            pos_bound == textures_map["position"],
-            f"bound={pos_bound}",
-        )
-        if textures_map.get("rotation") is not None:
-            rot_bound = mel.get_material_instance_texture_parameter_value(
-                mi_asset, "Rotation Texture"
+
+def _import_assets(files, targets, manifest, parent, parameters, assign):
+    """先导入并标识输入资产, 最后创建实例, 避免重导时丢失角色归属"""
+    assets = {}
+    library = unreal.EditorAssetLibrary
+    for role, target in targets.items():
+        if role == "mesh":
+            asset = _import_vat_mesh(
+                files[role],
+                target,
+                manifest["mesh"],
+                is_hdr=manifest["textures"]["position"]["hdr"],
             )
-            record(
-                "mi_rotation_texture_bound",
-                rot_bound == textures_map["rotation"],
-                f"bound={rot_bound}",
-            )
-        if assign_material:
-            mat0 = mesh_asset.get_material(0)
-            record("mesh_material_assigned", mat0 == mi_asset, f"slot0={mat0}")
-
-    return checks, decoded_bounds
-
-
-def _import_manifest_textures(manifest, base_dir, dest_folder):
-    """按清单导入位置贴图与可选四元数旋转贴图"""
-    textures_map = {"position": None, "rotation": None}
-    for role in ("position", "rotation"):
-        tex_meta = manifest["textures"].get(role)
-        if tex_meta is None:
-            continue
-        tex_file = _resolve_manifest_file(base_dir, tex_meta.get("file"), f"{role} texture")
-        tex_stem = tex_file.stem
-        textures_map[role] = _import_vat_texture(tex_file, dest_folder, f"T_{tex_stem}", tex_meta)
-    return textures_map
+        elif role == "mi":
+            asset = _create_or_update_material_instance(target, parent, parameters, assets)
+        else:
+            asset = _import_vat_texture(files[role], target, manifest["textures"][role])
+        library.set_metadata_tag(asset, _OWNER_TAG, target["owner"])
+        if library.get_metadata_tag(asset, _OWNER_TAG) != target["owner"]:
+            raise RuntimeError(f"Failed to record VAT asset ownership: {target['package']}")
+        assets[role] = asset
+    if assign and "mi" in assets:
+        mesh = assets["mesh"]
+        for index in range(_slot_count(mesh)):
+            if mesh.set_material(index, assets["mi"]) is False:
+                raise RuntimeError(f"Cannot assign material slot {index}")
+        _notify_asset_changed(mesh)
+    return assets
 
 
 def import_vat_asset(
@@ -465,6 +927,7 @@ def import_vat_asset(
     auto_playback=None,
     playback_speed=1.0,
     save_assets=True,
+    overwrite=False,
     **options,
 ):
     """消费 *.vat.json 在 UE4/UE5 中一键导入模型、贴图、生成材质实例并执行验收检查
@@ -475,14 +938,16 @@ def import_vat_asset(
     create_material 为 True 时基于父材质创建并配置 MaterialInstanceConstant
     auto_playback 可选布尔覆写, 控制材质实例是否开启 Auto Playback
     playback_speed 写入材质实例的 Playback Speed 初始播放倍率 (默认 1.0)
-    save_assets 为 True 时自动保存本次导入与创建的全部资产
+    save_assets 为 True 且验收全部通过时逐个保存, 失败不删除或回滚已改动的资产
+    overwrite 仅允许显式覆盖同一清单路径、同一角色且类型一致的 OpenVAT 资产
     options 可选关键字项: use_legacy_bounds (bool|None)、assign_material (bool, 默认 True)、
         sync_browser (bool, 默认 False)
-    返回 包含 passed、assets、decoded_bounds 与 checks 列表的验收报告字典
+    返回 passed、assets、decoded_bounds、checks、save_status 与逐资产 save_results
     """
     use_legacy_bounds = options.pop("use_legacy_bounds", None)
-    assign_material = bool(options.pop("assign_material", True))
-    sync_browser = bool(options.pop("sync_browser", False))
+    assign_material = options.pop("assign_material", True)
+    sync_browser = options.pop("sync_browser", False)
+    confirm = options.pop("_confirm_overwrite", None)
     if options:
         raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(options))}")
     if unreal is None:
@@ -492,73 +957,49 @@ def import_vat_asset(
             "parent_material_path must be explicitly provided when create_material=True"
         )
 
-    manifest, base_dir = load_vat_manifest(vat_json_path)
-    dest_folder = _ensure_content_folder(dest_content_folder)
-    stem = Path(manifest["mesh"]["file"]).stem
-
-    # 1. 导入静态代理网格
-    mesh_file = _resolve_manifest_file(base_dir, manifest["mesh"].get("file"), "mesh")
-    is_hdr = bool(manifest["textures"]["position"].get("hdr", True))
-    mesh_asset = _import_vat_mesh(
-        mesh_file, dest_folder, f"SM_{stem}", manifest["mesh"], is_hdr=is_hdr
-    )
-
-    # 2. 导入位置贴图与可选四元数旋转贴图
-    textures_map = _import_manifest_textures(manifest, base_dir, dest_folder)
-
-    # 3. 按需基于父材质创建材质实例 (不改动父材质)
-    preset = manifest["engine_presets"]["ue_vat3_sbd"]
-    mi_asset = None
-    if create_material:
-        mi_asset = _create_or_update_material_instance(
-            dest_folder,
-            f"MI_{stem}",
-            parent_material_path,
-            preset,
-            textures_map,
-            use_legacy_bounds=use_legacy_bounds,
-            auto_playback=auto_playback,
-            playback_speed=playback_speed,
+    if not all(
+        type(v) is bool
+        for v in (create_material, assign_material, save_assets, sync_browser, overwrite)
+    ):
+        raise TypeError(
+            "create_material, assign_material, save_assets, sync_browser and overwrite must be bool"
         )
-        if assign_material:
-            mesh_asset.set_material(0, mi_asset)
-            _notify_asset_changed(mesh_asset)
+    # 预检无副作用, 缺失最后一张贴图或任一目标冲突时也不创建目录或启动任务
+    folder = _normalize_content_folder(dest_content_folder)
+    manifest, base_dir = load_vat_manifest(vat_json_path)
+    files = _source_files(manifest, base_dir)
+    parameters = _material_parameters(manifest, use_legacy_bounds, auto_playback, playback_speed)
+    parent = _preflight_parent(parent_material_path, parameters) if create_material else None
+    source = os.path.normcase(str(Path(vat_json_path).resolve()))
+    targets = _asset_targets(files, folder, parent, source)
+    if create_material:
+        _check_parent_chain(parent, targets["mi"])
+    _authorize_overwrite(targets, overwrite, confirm)
 
-    # 4. 运行编辑器内验收检查并按需保存全部资产
-    default_legacy = preset.get("static_switches", {}).get(
-        "Support Legacy Parameters and Instancing", False
-    )
-    expect_legacy = bool(default_legacy if use_legacy_bounds is None else use_legacy_bounds)
+    _ensure_content_folder(folder)
+    assets = _import_assets(files, targets, manifest, parent, parameters, assign_material)
     checks, decoded_bounds = _run_in_editor_checks(
-        mesh_asset,
-        textures_map,
-        mi_asset,
-        manifest,
-        expect_legacy=expect_legacy,
-        assign_material=assign_material and create_material,
+        assets, manifest, parent, parameters, assign_material
     )
-
-    asset_paths = [
-        asset.get_path_name()
-        for asset in (mesh_asset, mi_asset, textures_map["position"], textures_map["rotation"])
-        if asset is not None
-    ]
-    if save_assets:
-        for path in asset_paths:
-            unreal.EditorAssetLibrary.save_asset(path, only_if_is_dirty=False)
-    if sync_browser:
-        unreal.EditorAssetLibrary.sync_browser_to_objects(asset_paths)
+    paths = {role: asset.get_path_name() for role, asset in assets.items()}
+    save_status, save_results = _save_checked_assets(paths.values(), checks, save_assets)
+    if sync_browser and all(c["passed"] for c in checks):
+        try:
+            unreal.EditorAssetLibrary.sync_browser_to_objects(list(paths.values()))
+        except Exception as exc:
+            _record(checks, "sync_browser", None, exc)
 
     return {
         "passed": all(c["passed"] for c in checks),
         "assets": {
-            "mesh": mesh_asset.get_path_name(),
-            "material_instance": mi_asset.get_path_name() if mi_asset else None,
-            "position_texture": textures_map["position"].get_path_name(),
-            "rotation_texture": (
-                textures_map["rotation"].get_path_name() if textures_map["rotation"] else None
-            ),
+            "mesh": paths["mesh"],
+            "material_instance": paths.get("mi"),
+            "position_texture": paths["position"],
+            "rotation_texture": paths.get("rotation"),
         },
+        "save_status": save_status,
+        "material_status": "checked" if create_material else "not_requested",
+        "save_results": save_results,
         "decoded_bounds": decoded_bounds,
         "checks": checks,
     }
@@ -581,18 +1022,12 @@ def _fs_path_to_game_path(fs_path, content_root):
     return "/Game" if not parts else "/Game/" + "/".join(parts)
 
 
-def _fs_uasset_to_game_path(uasset_path, content_root):
-    """将 UE Content 目录下的 .uasset 本地文件路径转换为 /Game/... 资产路径
-
-    uasset_path 用户在系统文件选择器中选中的 .uasset 文件路径
-    content_root UE 工程的本地 Content 根目录绝对路径
-    返回 不含扩展名的 /Game/... 资产路径, 非 .uasset 或越界时抛出 ValueError
-    """
-    p = Path(uasset_path).resolve()
-    if p.suffix.lower() != ".uasset":
-        raise ValueError(f"Selected file must be a UE .uasset file: {p.name}")
-    folder_game = _fs_path_to_game_path(p.parent, content_root)
-    return f"{folder_game}/{p.stem}"
+def _validate_subfolder_name(name):
+    """校验新建 UE Content 子文件夹名仅含字母/数字/下划线, 拦截路径穿越与 UE 非法包名字符"""
+    cleaned = (name or "").strip()
+    if not cleaned or not re.fullmatch(r"[A-Za-z0-9_]+", cleaned):
+        raise ValueError("文件夹名仅允许字母、数字与下划线 (不可含空格、斜杠或 ..)")
+    return cleaned
 
 
 def _get_content_root():
@@ -603,23 +1038,21 @@ def _get_content_root():
     return Path(raw).resolve()
 
 
-def _game_path_to_fs_dir(game_path, content_root):
-    """将 /Game/... 目录路径映射回本地初始浏览目录, 不存在时回退到 Content 根目录"""
-    try:
-        norm = _normalize_content_folder(game_path)
-    except ValueError:
-        return content_root
-    sub = norm[len("/Game") :].lstrip("/")
-    candidate = (content_root / sub) if sub else content_root
-    return candidate if candidate.is_dir() else content_root
-
-
 def _normalize_cb_folder(raw_path):
     """把 UE Content Browser 返回的 /All/Game/... 或 /Game/... 标准化为 /Game/..."""
     p = str(raw_path or "").strip()
     if p.startswith("/All/Game"):
         p = p[len("/All") :]
-    return p if p.startswith("/Game") else ""
+    if p.startswith("/Game"):
+        try:
+            return _normalize_content_folder(p)
+        except ValueError:
+            return ""
+    return ""
+
+
+def _warn(message):
+    getattr(unreal, "log_warning", print)(f"OpenVAT: {message}")
 
 
 def _detect_cb_folder(eul):
@@ -634,12 +1067,17 @@ def _detect_cb_folder(eul):
             continue
         try:
             val = fn()
-            first = val[0] if isinstance(val, (list, tuple)) and val else val
-            norm = _normalize_cb_folder(first)
-            if norm:
-                return norm
-        except Exception:
-            pass
+            # UE Array 不继承 list, 单个 Name 和 str 又不能按字符遍历
+            try:
+                values = (val,) if isinstance(val, str) else iter(val)
+            except TypeError:
+                values = (val,)
+            for value in values:
+                norm = _normalize_cb_folder(value)
+                if norm:
+                    return norm
+        except Exception as exc:
+            _warn(f"{getter}: {exc}")
     return ""
 
 
@@ -653,23 +1091,28 @@ def _detect_editor_defaults():
     if eul is None:
         return dest, parent_mat
 
-    cb_folder = _detect_cb_folder(eul)
-    if cb_folder:
-        dest = cb_folder
-
-    # 读取选中资产: 若选中材质则自动填父材质, 若未读到目录则回退为选中资产所在目录
+    dest = _detect_cb_folder(eul)
+    # 只查 AssetData, 缺失 API 时也不调用 get_selected_assets 触发大批资产加载
     try:
-        for asset in getattr(eul, "get_selected_assets", lambda: ())():
-            pkg_path = asset.get_path_name().split(".")[0]
-            if dest == "/Game/VAT" and "/" in pkg_path:
-                folder = _normalize_cb_folder(pkg_path.rsplit("/", 1)[0])
-                if folder:
-                    dest = folder
-            if not parent_mat and isinstance(asset, (unreal.Material, unreal.MaterialInstance)):
+        for data in getattr(eul, "get_selected_asset_data", lambda: ())() or ():
+            pkg_path = str(data.package_name)
+            if not dest:
+                dest = _normalize_cb_folder(pkg_path.rsplit("/", 1)[0])
+            class_path = getattr(data, "asset_class_path", None)
+            cls = getattr(class_path, "asset_name", None) or getattr(data, "asset_class", "")
+            if str(cls) in ("Material", "MaterialInstanceConstant"):
                 parent_mat = pkg_path
-    except Exception:
-        pass
-    return dest, parent_mat
+                break
+    except Exception as exc:
+        _warn(f"get_selected_asset_data: {exc}")
+    return dest or "/Game/VAT", parent_mat
+
+
+_PLAYBACK_MODES = {"按清单": None, "自动": True, "手动": False}
+
+
+def _speed_enabled(state):
+    return state["create_mi"].get() and _PLAYBACK_MODES[state["auto_play"].get()] is not False
 
 
 def _execute_dialog_import(root, messagebox, state):
@@ -688,28 +1131,50 @@ def _execute_dialog_import(root, messagebox, state):
         )
         return None
     try:
-        speed = float(state["speed"].get().strip() or "1.0")
+        speed = float(state["speed"].get().strip() or "1.0") if _speed_enabled(state) else 1.0
+        _number(speed, "Playback Speed")
     except ValueError:
         messagebox.showerror("Invalid Speed", "播放速度倍率必须为数字。", parent=root)
         return None
+
+    def confirm(paths):
+        return messagebox.askyesno(
+            "确认覆盖 OpenVAT 资产",
+            "以下资产属于同一清单, 覆盖将修改当前资产, 无法自动回滚。是否继续?\n"
+            + "\n".join(paths),
+            default="no",
+            parent=root,
+        )
+
     try:
         rep = import_vat_asset(
             vat_json_path=jpath,
             dest_content_folder=state["dest"].get().strip(),
             parent_material_path=parent_path,
             create_material=create_mi,
-            auto_playback=bool(state["auto_play"].get()),
+            auto_playback=_PLAYBACK_MODES[state["auto_play"].get()] if create_mi else None,
             playback_speed=speed,
             assign_material=create_mi,
             save_assets=True,
             sync_browser=True,
+            _confirm_overwrite=confirm,
         )
-    except Exception as exc:
-        messagebox.showerror("Import Failed", str(exc), parent=root)
+    except _ImportCancelled:
         return None
-    summary = "\n".join(f"[{'PASS' if c['passed'] else 'FAIL'}] {c['name']}" for c in rep["checks"])
-    title = "Import Succeeded" if rep["passed"] else "Import Completed With Warnings"
-    messagebox.showinfo(title, f"Mesh: {rep['assets']['mesh']}\n\n{summary}", parent=root)
+    except Exception as exc:
+        messagebox.showerror(
+            "Import Failed", f"{exc}\n已导入的资产可能仍有未保存的改动。", parent=root
+        )
+        return None
+    summary = f"Mesh: {rep['assets']['mesh']}\n保存状态: {rep['save_status']}"
+    if rep["passed"]:
+        messagebox.showinfo("Import Succeeded", summary, parent=root)
+    else:
+        errors = [
+            f"[{c['status']}] {c['name']}: {c['detail']}" for c in rep["checks"] if not c["passed"]
+        ]
+        _warn("\n".join(errors))
+        messagebox.showerror("Import Failed", summary + "\n" + "\n".join(errors[:5]), parent=root)
     return rep
 
 
@@ -753,16 +1218,31 @@ def _list_subfolders(fs_dir):
             for entry in it:
                 if not entry.name.startswith((".", "_svn")) and entry.is_dir(follow_symlinks=False):
                     names.append(entry.name)
-    except OSError:
-        return []
+    except OSError as exc:
+        _warn(f"无法读取目录 {fs_dir}: {exc}")
+        raise
     return sorted(names, key=str.lower)
 
 
 def _populate_tree_node(tree, node_fs, parent_id, fs_dir, loaded_nodes):
     """纯懒加载展开单层子节点, 绝不预扫描孙目录以免在大项目中触发海量磁盘 IO"""
-    for child in tree.get_children(parent_id):
-        tree.delete(child)
-    for sub_name in _list_subfolders(fs_dir):
+    names = _list_subfolders(fs_dir)
+    # Tk 会级联删除子树, Python 侧索引和焦点也必须同步清除
+    children = tree.get_children(parent_id)
+    pending = list(children)
+    removed = set()
+    while pending:
+        node = pending.pop()
+        pending.extend(tree.get_children(node))
+        removed.add(node)
+        node_fs.pop(node, None)
+    loaded_nodes.difference_update(removed)
+    if removed.intersection(tree.selection()) or tree.focus() in removed:
+        tree.selection_set(parent_id)
+        tree.focus(parent_id)
+    if children:
+        tree.delete(*children)
+    for sub_name in names:
         sub_fs = fs_dir / sub_name
         cid = tree.insert(parent_id, "end", text=sub_name)
         node_fs[cid] = sub_fs
@@ -799,28 +1279,40 @@ def _expand_tree_to_game_path(tree, node_fs, root_id, content_root, game_path, l
     return cur_id
 
 
-def _pick_ue_folder_popup(root, tk, ttk, simpledialog, state, content_root):
-    """在窗口内弹出极速懒加载 UE /Game 目录树浏览器 (自适应高分屏行高, 零孙目录预扫)"""
+def _create_scrolled_treeview(win, tk, ttk, style_name, row_h, *, fix_tag_map=False):
+    """创建带高分屏自适应行高与纵横双滚动条的 Treeview 容器 (供目录树与材质树复用)"""
     from tkinter import font as tkfont
 
-    line_h = tkfont.nametofont("TkDefaultFont").metrics("linespace")
-    row_h = max(28, int(line_h * 1.6))
-
-    win = tk.Toplevel(root)
-    win.title("选择 UE Content 目标目录 (/Game)")
-    win.geometry(f"{max(600, line_h * 28)}x{max(480, line_h * 22)}")
-    win.transient(root)
-    win.grab_set()
-
     style = ttk.Style(win)
-    style.configure("VATFolder.Treeview", rowheight=row_h)
-
-    cur_label = tk.StringVar(value=state["dest"].get().strip() or "/Game")
-    tk.Label(win, textvariable=cur_label, anchor="w").pack(fill="x", padx=10, pady=(8, 4))
+    style.configure(style_name, rowheight=row_h)
+    if fix_tag_map:
+        # 兼容 UE4.26 内置 Tcl/Tk 8.6.9: 移除 !disabled/!selected 覆盖项使 tag background 浅灰底色生效
+        for opt in ("foreground", "background"):
+            kept = [
+                e
+                for e in style.map("Treeview", query_opt=opt)
+                if e[:2] != ("!disabled", "!selected")
+            ]
+            style.map(style_name, **{opt: kept})
 
     frame = tk.Frame(win)
     frame.pack(fill="both", expand=True, padx=10, pady=4)
-    tree = ttk.Treeview(frame, show="tree", style="VATFolder.Treeview")
+    tree = ttk.Treeview(frame, show="tree", style=style_name, selectmode="browse")
+    font = tkfont.Font(root=win, name="TkDefaultFont", exists=True)
+
+    def fit_selected(_event):
+        # Treeview 不会随文本自动加宽 #0 列, 只测选中行以免遍历整棵项目树
+        item = tree.focus()
+        if not item:
+            return
+        width = font.measure(tree.item(item, "text")) + row_h
+        while item:
+            width += row_h
+            item = tree.parent(item)
+        if width > tree.column("#0", "minwidth"):
+            tree.column("#0", minwidth=width, width=max(width, tree.column("#0", "width")))
+
+    tree.bind("<<TreeviewSelect>>", fit_selected)
     ybar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
     xbar = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
     tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
@@ -829,6 +1321,38 @@ def _pick_ue_folder_popup(root, tk, ttk, simpledialog, state, content_root):
     xbar.grid(row=1, column=0, sticky="ew")
     frame.rowconfigure(0, weight=1)
     frame.columnconfigure(0, weight=1)
+    return tree
+
+
+def _ask_subfolder(win, simpledialog, messagebox):
+    raw_name = simpledialog.askstring(
+        "新建子目录", "请输入新文件夹名称 (字母/数字/下划线):", parent=win
+    )
+    if raw_name is not None:
+        try:
+            return _validate_subfolder_name(raw_name)
+        except ValueError as exc:
+            messagebox.showwarning("文件夹名称无效", str(exc), parent=win)
+    return None
+
+
+def _pick_ue_folder_popup(root, tk, ttk, simpledialog, messagebox, state, content_root):
+    """在窗口内弹出极速懒加载 UE /Game 目录树浏览器 (自适应高分屏行高, 零孙目录预扫)"""
+    from tkinter import font as tkfont
+
+    line_h = tkfont.Font(root=root, name="TkDefaultFont", exists=True).metrics("linespace")
+    row_h = max(28, int(line_h * 1.6))
+
+    win = tk.Toplevel(root)
+    win.title("选择 UE Content 目标目录 (/Game)")
+    win.geometry(f"{max(600, line_h * 28)}x{max(480, line_h * 22)}")
+    win.transient(root)
+    win.grab_set()
+
+    cur_label = tk.StringVar(win, value=state["dest"].get().strip() or "/Game")
+    tk.Label(win, textvariable=cur_label, anchor="w").pack(fill="x", padx=10, pady=(8, 4))
+
+    tree = _create_scrolled_treeview(win, tk, ttk, "VATFolder.Treeview", row_h)
 
     root_id = tree.insert("", "end", text="/Game", open=True)
     node_fs = {root_id: content_root}
@@ -847,25 +1371,29 @@ def _pick_ue_folder_popup(root, tk, ttk, simpledialog, state, content_root):
             cur_label.set(_fs_path_to_game_path(node_fs[sel], content_root))
 
     def create_subfolder():
-        sel = tree.focus() or root_id
-        base_fs = node_fs.get(sel, content_root)
-        name = simpledialog.askstring("新建子目录", "请输入新文件夹名称:", parent=win)
-        if not name or not name.strip():
+        sel = tree.focus()
+        if sel not in node_fs:
             return
-        new_fs = base_fs / name.strip()
-        new_fs.mkdir(parents=True, exist_ok=True)
-        loaded_nodes.discard(sel)
+        base_fs = node_fs[sel]
+        safe_name = _ask_subfolder(win, simpledialog, messagebox)
+        if not safe_name:
+            return
+        new_fs = base_fs / safe_name
+        new_path = _fs_path_to_game_path(new_fs, content_root)
+        new_fs.mkdir(exist_ok=True)
         _populate_tree_node(tree, node_fs, sel, base_fs, loaded_nodes)
-        tree.item(sel, open=True)
-        cur_label.set(_fs_path_to_game_path(new_fs, content_root))
+        _expand_tree_to_game_path(tree, node_fs, root_id, content_root, new_path, loaded_nodes)
+        cur_label.set(new_path)
 
     def confirm():
-        state["dest"].set(cur_label.get())
-        win.destroy()
+        sel = tree.focus()
+        if sel in node_fs and sel in tree.selection():
+            state["dest"].set(_fs_path_to_game_path(node_fs[sel], content_root))
+            win.destroy()
 
+    # 保持双击自然展开/收起文件夹, 点击“确定”按钮确认最终目标目录
     tree.bind("<<TreeviewOpen>>", on_open)
-    tree.bind("<<TreeviewSelect>>", on_select)
-    tree.bind("<Double-1>", lambda _e: confirm())
+    tree.bind("<<TreeviewSelect>>", on_select, add="+")
 
     btns = tk.Frame(win)
     btns.pack(fill="x", padx=10, pady=8)
@@ -875,75 +1403,155 @@ def _pick_ue_folder_popup(root, tk, ttk, simpledialog, state, content_root):
 
 
 def _list_project_materials():
-    """通过 UE AssetRegistry 快速列出 /Game 下全部母材质路径, 名称含 VAT 的母材质优先置顶"""
+    """只根据材质名中的 VAT 单词排序, 不将 Private 等子串误判为 VAT"""
     ar = unreal.AssetRegistryHelpers.get_asset_registry()
-    flt = unreal.ARFilter(class_names=["Material"], package_paths=["/Game"], recursive_paths=True)
-    paths = [str(ad.package_name) for ad in ar.get_assets(flt)]
+    if hasattr(unreal, "TopLevelAssetPath"):
+        classes = {"class_paths": [unreal.TopLevelAssetPath("/Script/Engine", "Material")]}
+    else:
+        classes = {"class_names": ["Material"]}
+    flt = unreal.ARFilter(package_paths=["/Game"], recursive_paths=True, **classes)
+    paths = {str(ad.package_name) for ad in ar.get_assets(flt)}
+    token = re.compile(r"(?:^|[\W_])vat(?:$|[\W_])", re.IGNORECASE)
     return sorted(
-        set(paths),
-        key=lambda p: (0 if "vat" in p.rsplit("/", 1)[-1].lower() else 1, p.lower()),
+        paths,
+        key=lambda p: (not token.search(p.rsplit("/", 1)[-1]), p.lower()),
     )
 
 
-def _build_material_tree(tree, all_mats, keyword, expand_all):
-    """按 /Game 目录层级构建母材质树, 仅包含命中关键词的分支, 返回 {node_id: material_path}"""
-    for child in tree.get_children(""):
-        tree.delete(child)
-    kw = keyword.strip().lower()
-    filtered = [p for p in all_mats if not kw or kw in p.lower()]
-    folder_nodes = {}
-    leaf_mats = {}
-    first_leaf = None
+class _MaterialTree:
+    """仅对展开的目录创建 Tcl 节点, 超大平铺目录按页展开"""
 
-    for mat_path in filtered:
-        parts = [p for p in mat_path.split("/") if p]
-        if len(parts) < 2:
-            continue
-        parent_id = ""
-        key_prefix = ""
-        for folder in parts[:-1]:
-            key_prefix = f"{key_prefix}/{folder}"
-            node_id = folder_nodes.get(key_prefix)
-            if node_id is None:
-                label = f"/{folder}" if not parent_id else folder
-                node_id = tree.insert(
-                    parent_id, "end", text=label, open=expand_all or not parent_id
-                )
-                folder_nodes[key_prefix] = node_id
-            parent_id = node_id
-        leaf_id = tree.insert(parent_id, "end", text=parts[-1], tags=("mat_file",))
-        leaf_mats[leaf_id] = mat_path
-        if first_leaf is None:
-            first_leaf = leaf_id
+    page_size = 150
 
-    return leaf_mats, first_leaf
+    def __init__(self, tree):
+        self.tree = tree
+        self.leaves = {}
+        self.pending = {}
+        tree.bind("<<TreeviewOpen>>", self.open_folder)
+
+    def clear(self):
+        self.leaves.clear()
+        self.pending.clear()
+        children = self.tree.get_children("")
+        if children:
+            self.tree.delete(*children)
+        self.tree.focus("")
+
+    def open_folder(self, _event):
+        node = self.tree.focus()
+        if node in self.pending:
+            self.tree.delete(*self.tree.get_children(node))
+            self._populate(node, self.pending.pop(node), False)
+
+    def _populate(self, parent, entries, expand):
+        for i, ((label, folder), item) in enumerate(entries):
+            if i == self.page_size:
+                more = self.tree.insert(parent, "end", text="更多...")
+                self.pending[more] = entries[i:]
+                self.tree.insert(more, "end", text="...")
+                break
+            if not folder:
+                node = self.tree.insert(parent, "end", text=label, tags=("mat_file",))
+                self.leaves[node] = item
+            else:
+                node = self.tree.insert(parent, "end", text=label, open=expand)
+                if expand:
+                    self._populate(node, list(item.items()), True)
+                else:
+                    self.pending[node] = list(item.items())
+                    self.tree.insert(node, "end", text="...")
+
+    def refresh(self, paths, keyword):
+        self.clear()
+        kw = keyword.strip().lower()
+        folders = {}
+        matches = [p for p in paths if not kw or kw in p.lower()]
+        if not matches:
+            return
+        for path in matches:
+            branch = folders
+            parts = path.split("/")[2:]
+            for name in parts[:-1]:
+                branch = branch.setdefault((name, True), {})
+            branch[(parts[-1], False)] = path
+        # 允许同一层的包与子目录同名
+        root = self.tree.insert("", "end", text="/Game", open=True)
+        expand = bool(kw) and len(matches) <= self.page_size
+        self._populate(root, list(folders.items()), expand)
+        if expand and self.leaves:
+            first = next(iter(self.leaves))
+            self.tree.selection_set(first)
+            self.tree.focus(first)
+            self.tree.see(first)
+
+    def selection(self, event=None):
+        node = self.tree.focus()
+        if event is not None and self.tree.identify_row(event.y) != node:
+            return None
+        return self.leaves.get(node) if node in self.tree.selection() else None
+
+
+def _bind_material_search(win, tree, search, label, paths, destination, button):
+    """输入时立即作废旧选择, 防抖仅延迟重建; 窗口销毁时注销 trace 和计时器"""
+    model = _MaterialTree(tree)
+    timer = None
+
+    def on_select(_event=None):
+        path = model.selection() if timer is None else None
+        label.set(path or "请选择具体材质节点")
+        button.configure(state="normal" if path else "disabled")
+
+    def refresh():
+        nonlocal timer
+        timer = None
+        model.refresh(paths, search.get())
+        on_select()
+
+    def schedule(*_args):
+        nonlocal timer
+        if timer is not None:
+            win.after_cancel(timer)
+        model.clear()
+        timer = win.after(120, refresh)
+        on_select()
+
+    def confirm(event=None):
+        path = model.selection(event) if timer is None else None
+        if path:
+            destination.set(path)
+            win.destroy()
+
+    def cleanup(event):
+        if event.widget is win:
+            if timer is not None:
+                win.after_cancel(timer)
+            search.trace_remove("write", trace)
+
+    trace = search.trace_add("write", schedule)
+    win.bind("<Destroy>", cleanup)
+    tree.bind("<<TreeviewSelect>>", on_select, add="+")
+    tree.bind("<Double-1>", confirm)
+    button.configure(command=confirm)
+    refresh()
 
 
 def _pick_parent_material_popup(root, tk, ttk, state):
-    """在窗口内弹出按目录层级组织的 UE 父材质树选择器 (支持实时搜索与自适应高分屏行高)"""
+    """在窗口内弹出按目录层级组织的 UE 父材质树选择器 (支持 120ms 防抖搜索与浅灰文件高亮)"""
     from tkinter import font as tkfont
 
-    line_h = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+    line_h = tkfont.Font(root=root, name="TkDefaultFont", exists=True).metrics("linespace")
     row_h = max(28, int(line_h * 1.6))
 
+    # 注册表查询失败时不创建带独占焦点的空窗口
+    all_mats = _list_project_materials()
     win = tk.Toplevel(root)
     win.title("选择 UE 父材质 (按目录层级浏览 / 支持关键词搜索)")
     win.geometry(f"{max(680, line_h * 34)}x{max(500, line_h * 22)}")
     win.transient(root)
     win.grab_set()
 
-    style = ttk.Style(win)
-    style.configure("VATMat.Treeview", rowheight=row_h)
-    # 兼容 UE4.26 内置 Tcl/Tk 8.6.9: 移除 !disabled/!selected 覆盖项使 tag background 浅灰底色生效
-    for opt in ("foreground", "background"):
-        kept = [
-            e for e in style.map("Treeview", query_opt=opt) if e[:2] != ("!disabled", "!selected")
-        ]
-        style.map("VATMat.Treeview", **{opt: kept})
-
-    all_mats = _list_project_materials()
-    search_var = tk.StringVar(value="VAT")
-    cur_label = tk.StringVar(value=state["mat"].get().strip() or "请选择具体材质节点")
+    search_var = tk.StringVar(win, value="VAT")
+    cur_label = tk.StringVar(win, value=state["mat"].get().strip() or "请选择具体材质节点")
 
     top = tk.Frame(win)
     top.pack(fill="x", padx=10, pady=(8, 4))
@@ -954,57 +1562,48 @@ def _pick_parent_material_popup(root, tk, ttk, state):
 
     tk.Label(win, textvariable=cur_label, anchor="w").pack(fill="x", padx=10, pady=(0, 4))
 
-    frame = tk.Frame(win)
-    frame.pack(fill="both", expand=True, padx=10, pady=4)
-    tree = ttk.Treeview(frame, show="tree", style="VATMat.Treeview")
+    tree = _create_scrolled_treeview(win, tk, ttk, "VATMat.Treeview", row_h, fix_tag_map=True)
     tree.tag_configure("mat_file", background="#EFEFEF")
-    ybar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-    xbar = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
-    tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
-    tree.grid(row=0, column=0, sticky="nsew")
-    ybar.grid(row=0, column=1, sticky="ns")
-    xbar.grid(row=1, column=0, sticky="ew")
-    frame.rowconfigure(0, weight=1)
-    frame.columnconfigure(0, weight=1)
 
-    leaf_box = {"mats": {}}
-
-    def refresh(*_args):
-        kw = search_var.get().strip()
-        mats_map, first_leaf = _build_material_tree(tree, all_mats, kw, expand_all=bool(kw))
-        leaf_box["mats"] = mats_map
-        if first_leaf is not None and kw:
-            tree.selection_set(first_leaf)
-            tree.focus(first_leaf)
-            tree.see(first_leaf)
-            cur_label.set(mats_map[first_leaf])
-
-    def on_select(_event):
-        sel = tree.focus()
-        if sel in leaf_box["mats"]:
-            cur_label.set(leaf_box["mats"][sel])
-
-    def confirm():
-        sel = tree.focus()
-        if sel in leaf_box["mats"]:
-            state["mat"].set(leaf_box["mats"][sel])
-            win.destroy()
-
-    def on_double_click(_event):
-        sel = tree.focus()
-        if sel in leaf_box["mats"]:
-            confirm()
-
-    search_var.trace_add("write", refresh)
-    tree.bind("<<TreeviewSelect>>", on_select)
-    tree.bind("<Double-1>", on_double_click)
-    refresh()
     ent.focus_set()
 
     btns = tk.Frame(win)
     btns.pack(fill="x", padx=10, pady=8)
     tk.Button(btns, text="取消", width=10, command=win.destroy).pack(side="right", padx=(6, 0))
-    tk.Button(btns, text="确定", width=12, command=confirm).pack(side="right")
+    button = tk.Button(btns, text="确定", width=12)
+    button.pack(side="right")
+    _bind_material_search(win, tree, search_var, cur_label, all_mats, state["mat"], button)
+
+
+def _attach_slate_pump(root):
+    """由编辑器主线程驱动 Tk, 防止打开选择窗口后整个 UE 编辑器被 mainloop 占用"""
+    register = getattr(unreal, "register_slate_post_tick_callback", None)
+    unregister = getattr(unreal, "unregister_slate_post_tick_callback", None)
+    if not callable(register) or not callable(unregister):
+        return False
+    busy = False
+    closed = False
+
+    def close(event):
+        nonlocal closed
+        if event.widget is root and not closed:
+            closed = True
+            unregister(handle)
+
+    def tick(_delta):
+        nonlocal busy
+        # 原生文件框或导入任务可能递归进入 Slate, 不能在同一个 Tk 回调中再次泵消息
+        if closed or busy:
+            return
+        busy = True
+        try:
+            root.update()
+        finally:
+            busy = False
+
+    handle = register(tick)
+    root.bind("<Destroy>", close, add="+")
+    return True
 
 
 def open_import_dialog(
@@ -1012,12 +1611,14 @@ def open_import_dialog(
     default_dest_folder="",
     default_parent_material="",
     default_json_dir="",
+    non_blocking=False,
 ):
     """唤起桌面导入窗口, 全部路径均支持图形化浏览选择并一键导入模型、贴图与可选创建材质实例
 
     - *.vat.json 清单: 优先调用 UE 原生 C++ 文件选择框 (CAFilePickerStatics)
     - UE 目标目录: 内置 /Game 懒加载目录树浏览器 (支持新建子目录, 规避 Windows COM 冲突)
     - 父材质路径: 内置 AssetRegistry 可搜索材质选择器 (默认置顶 VAT 材质)
+    - non_blocking=True 时优先使用 Slate 回调并立即返回 None, 默认同步调用返回报告
     """
     if unreal is None:
         raise RuntimeError("open_import_dialog must be executed inside Unreal Engine Python")
@@ -1025,10 +1626,21 @@ def open_import_dialog(
     import tkinter as tk
     from tkinter import filedialog, messagebox, simpledialog, ttk
 
+    # 模块重载时仍复用同一个导入窗口, 不重复注册 Tick
+    current = getattr(tk, "_default_root", None)
+    if getattr(current, "_openvat_importer", False):
+        current.deiconify()
+        current.lift()
+        return None
     content_root = _get_content_root()
     cb_dest, cb_mat = _detect_editor_defaults()
     result_box = {"report": None}
     root = tk.Tk()
+    root._openvat_importer = True
+    # UE 嵌入 Python 时没有可见终端, Tk 默认异常处理会让选择器看起来无响应
+    root.report_callback_exception = lambda _cls, exc, _tb: messagebox.showerror(
+        "OpenVAT", str(exc), parent=root
+    )
     root.title("OpenVAT 3.0 One-Click Importer")
     # 允许横向拉伸并由 Tk 按当前系统 DPI 自动计算窗口尺寸, 避免高分屏 (150%/200%) 裁掉右侧按钮列
     root.resizable(True, False)
@@ -1037,12 +1649,12 @@ def open_import_dialog(
     root.focus_force()
 
     state = {
-        "json": tk.StringVar(value=""),
-        "dest": tk.StringVar(value=default_dest_folder or cb_dest),
-        "mat": tk.StringVar(value=default_parent_material or cb_mat),
-        "create_mi": tk.BooleanVar(value=True),
-        "auto_play": tk.BooleanVar(value=False),
-        "speed": tk.StringVar(value="1.0"),
+        "json": tk.StringVar(root, value=""),
+        "dest": tk.StringVar(root, value=default_dest_folder or cb_dest),
+        "mat": tk.StringVar(root, value=default_parent_material or cb_mat),
+        "create_mi": tk.BooleanVar(root, value=True),
+        "auto_play": tk.StringVar(root, value="按清单"),
+        "speed": tk.StringVar(root, value="1.0"),
     }
     mat_widgets = []
 
@@ -1050,6 +1662,7 @@ def open_import_dialog(
         widget_state = "normal" if state["create_mi"].get() else "disabled"
         for w in mat_widgets:
             w.configure(state=widget_state)
+        ent_speed.configure(state="normal" if _speed_enabled(state) else "disabled")
 
     def on_confirm():
         rep = _execute_dialog_import(root, messagebox, state)
@@ -1071,7 +1684,9 @@ def open_import_dialog(
     tk.Button(
         root,
         text="选择目录...",
-        command=lambda: _pick_ue_folder_popup(root, tk, ttk, simpledialog, state, content_root),
+        command=lambda: _pick_ue_folder_popup(
+            root, tk, ttk, simpledialog, messagebox, state, content_root
+        ),
     ).grid(row=1, column=2, sticky="ew", **pad)
 
     chk_mi = tk.Checkbutton(
@@ -1096,17 +1711,27 @@ def open_import_dialog(
     ent_speed = tk.Entry(root, textvariable=state["speed"], width=12)
     ent_speed.grid(row=4, column=1, sticky="w", **pad)
 
-    chk_auto = tk.Checkbutton(
+    modes = tk.Frame(root)
+    modes.grid(row=5, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+    mat_widgets.extend([ent_mat, btn_mat])
+    for mode in _PLAYBACK_MODES:
+        choice = tk.Radiobutton(
+            modes,
+            text=mode,
+            value=mode,
+            variable=state["auto_play"],
+            command=toggle_material_fields,
+        )
+        choice.pack(side="left", padx=6)
+        mat_widgets.append(choice)
+    tk.Label(
         root,
-        text="开启 Auto Playback 自动循环 (关闭时可在 LevelSequence K 帧 Display Frame 控速并定格末帧)",
-        variable=state["auto_play"],
-    )
-    chk_auto.grid(row=5, column=0, columnspan=3, sticky="w", padx=8, pady=4)
-    mat_widgets.extend([ent_mat, btn_mat, ent_speed, chk_auto])
+        text="手动模式: 在 Sequencer 为 Display Frame 打关键帧, 完成时选 Keep State 保留末帧。",
+    ).grid(row=6, column=0, columnspan=3, sticky="w", padx=8, pady=4)
     toggle_material_fields()
 
     btns = tk.Frame(root)
-    btns.grid(row=6, column=0, columnspan=3, pady=12)
+    btns.grid(row=7, column=0, columnspan=3, pady=12)
     tk.Button(btns, text="开始导入", width=18, command=on_confirm).pack(side="left", padx=8)
     tk.Button(btns, text="取消", width=10, command=root.destroy).pack(side="left", padx=8)
 
@@ -1117,6 +1742,8 @@ def open_import_dialog(
     root.geometry(f"{req_w}x{req_h}")
     root.minsize(req_w, req_h)
 
+    if non_blocking and _attach_slate_pump(root):
+        return None
     root.mainloop()
     return result_box["report"]
 
@@ -1147,7 +1774,7 @@ def register_ue_menu(
         f"ue_import_vat.open_import_dialog("
         f"default_dest_folder={default_dest_folder!r}, "
         f"default_parent_material={default_parent_material!r}, "
-        f"default_json_dir={default_json_dir!r})"
+        f"default_json_dir={default_json_dir!r}, non_blocking=True)"
     )
     entry = unreal.ToolMenuEntry(
         name="OpenVAT3ImportEntry",
@@ -1168,4 +1795,4 @@ def register_ue_menu(
 
 
 if __name__ == "__main__" and unreal is not None:
-    open_import_dialog()
+    open_import_dialog(non_blocking=True)

@@ -19,6 +19,8 @@ def calculate_pot_resolution(num_vertices, num_frames, *, packed=False):
     packed 为 True 时上下两半分别容纳位置与法线, 需求高度翻倍
     返回 (width, height, num_wraps) 三元组, 无合适候选时返回 None
     """
+    if num_vertices <= 0 or num_frames <= 0:
+        return None
     height_factor = 2 if packed else 1
     best = None
     best_area = float("inf")
@@ -63,8 +65,12 @@ def plan_uv_layout(
     target_width 可选定宽上限 (如 1024); 设置且 use_single_row=False 时采用 CustomSize 精确高度排布
     返回 UVLayout 实例, 超出 8192 分辨率上限时返回 None
     """
+    if num_vertices <= 0 or num_frames <= 0:
+        return None
     if use_single_row:
         height = num_frames * 2 if packed else num_frames
+        if max(num_vertices, height) > 8192:
+            return None
         return UVLayout(
             width=num_vertices,
             height=height,
@@ -75,10 +81,9 @@ def plan_uv_layout(
         )
 
     if target_width is not None:
-        max_w = int(target_width)
-        if max_w < 1 or max_w > 8192:
+        if not isinstance(target_width, int) or not 1 <= target_width <= 8192:
             return None
-        width = min(max_w, num_vertices)
+        width = min(target_width, num_vertices)
         num_wraps = math.ceil(num_vertices / width)
         height = num_frames * num_wraps * (2 if packed else 1)
         if height > 8192:
@@ -160,28 +165,17 @@ def scatter_frames_interleaved(canvas, data, uv_layout, channel_slice):
     active_w = min(uv_layout.width, num_verts)
     num_wraps = uv_layout.num_wraps
     active_h = num_frames * num_wraps
-    padded_v = num_wraps * active_w
-
     ordered = data[:, ::-1] if uv_layout.vertex_order == "reversed" else data
-    if ordered.ndim == 2:
-        if padded_v > num_verts:
-            buf = np.zeros((num_frames, padded_v), dtype=np.float32)
-            buf[:, :num_verts] = ordered
-        else:
-            buf = ordered
-        block = buf.reshape((active_h, active_w))
-    else:
-        channels = ordered.shape[2]
-        if padded_v > num_verts:
-            buf = np.zeros((num_frames, padded_v, channels), dtype=np.float32)
-            buf[:, :num_verts, :] = ordered
-        else:
-            buf = ordered
-        block = buf.reshape((active_h, active_w, channels))
-
-    # Blender 图像数组第 0 行在底边, 因此将 UE 顶行 y_ue=0 反转写入 Blender 顶行 H-1
-    y_start = uv_layout.height - active_h
-    canvas[y_start : uv_layout.height, :active_w, channel_slice] = block[::-1]
+    # 只拆分行维度, 保留倒序画布的负步长; 展平整张图会悄悄创建副本
+    view = canvas[::-1][:active_h, :active_w, channel_slice].reshape(
+        num_frames, num_wraps, active_w, *data.shape[2:]
+    )
+    full, tail = divmod(num_verts, active_w)
+    split = full * active_w
+    view[:, :full] = ordered[:, :split].reshape(num_frames, full, active_w, *data.shape[2:])
+    if tail:
+        view[:, full, :tail] = ordered[:, split:]
+        view[:, full, tail:] = 0
 
 
 def scatter_frames_to_canvas(canvas, data_fvc, uv_layout, y_base):

@@ -5,6 +5,36 @@
 
 import numpy as np
 
+# 按顶点帧样本数限制临时缓冲, 单帧超大网格也要分批
+_TBN_BLOCK_SIZE = 65536
+
+
+def _vector_buffer(vectors, in_place):
+    """仅复用可写 float32 数组, 其余输入在当前块内转为独立缓冲"""
+    if (
+        in_place
+        and isinstance(vectors, np.ndarray)
+        and vectors.dtype == np.float32
+        and vectors.flags.writeable
+    ):
+        return vectors
+    return np.array(vectors, dtype=np.float32, copy=True)
+
+
+def _normalize_in_place(vectors, min_sq, *, normalized=False):
+    """复用长度平方缓冲做单位化, 返回需要由调用方按语义回退的退化掩码"""
+    length_sq = np.einsum("...i,...i->...", vectors, vectors)
+    invalid = ~(np.isfinite(length_sq) & (length_sq > min_sq))
+    if invalid.any():
+        length_sq[invalid] = np.float32(1.0)
+    else:
+        invalid = None
+    if not normalized:
+        np.sqrt(length_sq, out=length_sq)
+        np.reciprocal(length_sq, out=length_sq)
+        vectors *= length_sq[..., None]
+    return invalid
+
 
 def blender_to_ue_positions(pos_bl, unit_scale=100.0, *, in_place=False):
     """将 Blender 右手 Z-up 米制坐标/偏移转换为 UE 左手 Z-up 厘米坐标: (x, -y, z) * unit_scale
@@ -14,15 +44,7 @@ def blender_to_ue_positions(pos_bl, unit_scale=100.0, *, in_place=False):
     in_place 为 True 且输入为可写 float32 数组时原地改写, 省去整份大缓冲拷贝
     返回 同形状的 float32 UE 坐标数组
     """
-    if (
-        in_place
-        and isinstance(pos_bl, np.ndarray)
-        and pos_bl.dtype == np.float32
-        and pos_bl.flags.writeable
-    ):
-        out = pos_bl
-    else:
-        out = np.array(pos_bl, dtype=np.float32, copy=True)
+    out = _vector_buffer(pos_bl, in_place)
     out[..., 1] *= np.float32(-1.0)
     if unit_scale != 1.0:
         out *= np.float32(unit_scale)
@@ -47,21 +69,17 @@ def blender_to_ue_vectors(vec_bl, *, in_place=False):
     in_place 为 True 且输入为可写 float32 数组时原地改写, 降低大网格编码期峰值内存
     返回 单位化后的 float32 UE 方向向量数组
     """
-    if (
-        in_place
-        and isinstance(vec_bl, np.ndarray)
-        and vec_bl.dtype == np.float32
-        and vec_bl.flags.writeable
-    ):
-        out = vec_bl
-    else:
-        out = np.array(vec_bl, dtype=np.float32, copy=True)
+    out = _vector_buffer(vec_bl, in_place)
     out[..., 1] *= np.float32(-1.0)
-    len_sq = np.einsum("...i,...i->...", out, out)
-    valid = len_sq > np.float32(1e-16)
-    inv_len = np.zeros_like(len_sq)
-    inv_len[valid] = np.float32(1.0) / np.sqrt(len_sq[valid])
-    out *= inv_len[..., None]
+    # 连续采集缓冲只需一组, 非连续视图按前导维度取子视图以免 reshape 复制整份数据
+    data = out.reshape(-1, 3) if out.flags.c_contiguous else np.atleast_2d(out)
+    for index in np.ndindex(data.shape[:-2]):
+        vectors = data[index]
+        for start in range(0, len(vectors), _TBN_BLOCK_SIZE):
+            block = vectors[start : start + _TBN_BLOCK_SIZE]
+            invalid = _normalize_in_place(block, np.float32(1e-16))
+            if invalid is not None:
+                block[invalid] = np.float32(0.0)
     return out
 
 
@@ -111,117 +129,124 @@ def _basis_columns_to_quaternions_xyzw(col_x, col_y, col_z):
     eps = np.float32(1e-12)
     quarter = np.float32(0.25)
 
-    if np.any(b0):
-        s = np.sqrt(np.maximum(trace[b0] + np.float32(1.0), eps)) * np.float32(2.0)
+    # 每个分支只扫描一次布尔掩码, 后续各分量读写复用同一组整数索引
+    idx = np.flatnonzero(b0)
+    if idx.size:
+        s = np.sqrt(np.maximum(trace[idx] + np.float32(1.0), eps)) * np.float32(2.0)
         inv_s = np.float32(1.0) / s
-        q[b0, 3] = quarter * s
-        q[b0, 0] = (m21[b0] - m12[b0]) * inv_s
-        q[b0, 1] = (m02[b0] - m20[b0]) * inv_s
-        q[b0, 2] = (m10[b0] - m01[b0]) * inv_s
-    if np.any(b1):
-        s = np.sqrt(np.maximum(np.float32(1.0) + m00[b1] - m11[b1] - m22[b1], eps)) * np.float32(
+        q[idx, 3] = quarter * s
+        q[idx, 0] = (m21[idx] - m12[idx]) * inv_s
+        q[idx, 1] = (m02[idx] - m20[idx]) * inv_s
+        q[idx, 2] = (m10[idx] - m01[idx]) * inv_s
+    idx = np.flatnonzero(b1)
+    if idx.size:
+        s = np.sqrt(np.maximum(np.float32(1.0) + m00[idx] - m11[idx] - m22[idx], eps)) * np.float32(
             2.0
         )
         inv_s = np.float32(1.0) / s
-        q[b1, 3] = (m21[b1] - m12[b1]) * inv_s
-        q[b1, 0] = quarter * s
-        q[b1, 1] = (m01[b1] + m10[b1]) * inv_s
-        q[b1, 2] = (m02[b1] + m20[b1]) * inv_s
-    if np.any(b2):
-        s = np.sqrt(np.maximum(np.float32(1.0) + m11[b2] - m00[b2] - m22[b2], eps)) * np.float32(
+        q[idx, 3] = (m21[idx] - m12[idx]) * inv_s
+        q[idx, 0] = quarter * s
+        q[idx, 1] = (m01[idx] + m10[idx]) * inv_s
+        q[idx, 2] = (m02[idx] + m20[idx]) * inv_s
+    idx = np.flatnonzero(b2)
+    if idx.size:
+        s = np.sqrt(np.maximum(np.float32(1.0) + m11[idx] - m00[idx] - m22[idx], eps)) * np.float32(
             2.0
         )
         inv_s = np.float32(1.0) / s
-        q[b2, 3] = (m02[b2] - m20[b2]) * inv_s
-        q[b2, 0] = (m01[b2] + m10[b2]) * inv_s
-        q[b2, 1] = quarter * s
-        q[b2, 2] = (m12[b2] + m21[b2]) * inv_s
-    if np.any(b3):
-        s = np.sqrt(np.maximum(np.float32(1.0) + m22[b3] - m00[b3] - m11[b3], eps)) * np.float32(
+        q[idx, 3] = (m02[idx] - m20[idx]) * inv_s
+        q[idx, 0] = (m01[idx] + m10[idx]) * inv_s
+        q[idx, 1] = quarter * s
+        q[idx, 2] = (m12[idx] + m21[idx]) * inv_s
+    idx = np.flatnonzero(b3)
+    if idx.size:
+        s = np.sqrt(np.maximum(np.float32(1.0) + m22[idx] - m00[idx] - m11[idx], eps)) * np.float32(
             2.0
         )
         inv_s = np.float32(1.0) / s
-        q[b3, 3] = (m10[b3] - m01[b3]) * inv_s
-        q[b3, 0] = (m02[b3] + m20[b3]) * inv_s
-        q[b3, 1] = (m12[b3] + m21[b3]) * inv_s
-        q[b3, 2] = quarter * s
+        q[idx, 3] = (m10[idx] - m01[idx]) * inv_s
+        q[idx, 0] = (m02[idx] + m20[idx]) * inv_s
+        q[idx, 1] = (m12[idx] + m21[idx]) * inv_s
+        q[idx, 2] = quarter * s
 
-    norm_sq = np.einsum("ij,ij->i", q, q)
-    valid = norm_sq > eps
-    inv_norm = np.zeros_like(norm_sq)
-    inv_norm[valid] = np.float32(1.0) / np.sqrt(norm_sq[valid])
-    q *= inv_norm[:, None]
-    if not np.all(valid):
-        q[~valid] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    invalid = _normalize_in_place(q, eps)
+    if invalid is not None:
+        q[invalid] = (0.0, 0.0, 0.0, 1.0)
     return q.reshape((*shape, 4))
 
 
-def matrices_to_quaternions_xyzw(mats):
-    """将批量 3x3 正交旋转矩阵 (det=+1) 向量化转换为单位四元数 (qx, qy, qz, qw)
+def _tbn_block(normals, tangents, *, in_place, normalized):
+    """仅在当前块内构造右手正交基, 退化法线回退到 +Z"""
+    n = _vector_buffer(normals, in_place)
+    invalid_n = _normalize_in_place(n, np.float32(1e-16), normalized=normalized)
+    if invalid_n is not None:
+        n[invalid_n] = (0.0, 0.0, 1.0)
 
-    mats shape=(..., 3, 3) 的旋转矩阵数组, 列向量为 [BasisX, BasisY, BasisZ]
-    返回 shape=(..., 4) 的 float32 单位四元数数组 (qx, qy, qz, qw)
-    """
-    m = np.asarray(mats, dtype=np.float32)
-    return _basis_columns_to_quaternions_xyzw(m[..., :, 0], m[..., :, 1], m[..., :, 2])
-
-
-def build_tbn_quaternions_ue(normals_ue, tangents_ue=None, *, in_place=False):
-    """由每帧 UE 空间法线与可选切线构造绝对 TBN 朝向四元数, 保证 det=+1 与帧间半球对齐
-
-    normals_ue shape=(F, V, 3) 的 UE 空间单位法线数组
-    tangents_ue 可选 shape=(F, V, 3) 的 UE 空间切线数组, 为 None 时自动生成正交切线
-    in_place 为 True 时直接复用已单位化的 normals_ue 与可写 tangents_ue 缓冲, 减少峰值内存
-    返回 shape=(F, V, 4) 的 float32 单位四元数 (qx, qy, qz, qw),
-        满足 Rotate(q, (0,0,1)) == N_ue 且 Rotate(q, (1,0,0)) == T_ue
-    """
-    reuse_n = (
-        in_place
-        and isinstance(normals_ue, np.ndarray)
-        and normals_ue.dtype == np.float32
-        and normals_ue.flags.writeable
-    )
-    n = normals_ue if reuse_n else np.array(normals_ue, dtype=np.float32, copy=True)
-    n_sq = np.einsum("...i,...i->...", n, n)
-    valid_n = n_sq > np.float32(1e-16)
-    inv_n = np.zeros_like(n_sq)
-    inv_n[valid_n] = np.float32(1.0) / np.sqrt(n_sq[valid_n])
-    n *= inv_n[..., None]
-    if not np.all(valid_n):
-        n[~valid_n] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
-
-    if tangents_ue is None:
+    if tangents is None:
         t = _fallback_tangents(n)
     else:
-        # 对输入切线做施密特正交化, 仅对极少数共线/零切线顶点延迟计算备选切线
-        reuse_t = (
-            in_place
-            and isinstance(tangents_ue, np.ndarray)
-            and tangents_ue.dtype == np.float32
-            and tangents_ue.flags.writeable
-        )
-        t = tangents_ue if reuse_t else np.array(tangents_ue, dtype=np.float32, copy=True)
+        # 即使输入已单位化, 正交投影仍会改变切线长度, 必须对投影结果归一化
+        t = _vector_buffer(tangents, in_place)
         proj = np.einsum("...i,...i->...", t, n)
         t -= proj[..., None] * n
-        t_sq = np.einsum("...i,...i->...", t, t)
-        valid_t = t_sq > np.float32(1e-8)
-        inv_t = np.zeros_like(t_sq)
-        inv_t[valid_t] = np.float32(1.0) / np.sqrt(t_sq[valid_t])
-        t *= inv_t[..., None]
-        if not np.all(valid_t):
-            t[~valid_t] = _fallback_tangents(n[~valid_t])
+        invalid_t = _normalize_in_place(t, np.float32(1e-8))
+        if invalid_t is not None:
+            t[invalid_t] = _fallback_tangents(n[invalid_t])
 
     # 因 n 与 t 已严格单位化且正交, BasisY = N x T 天然为单位正交向量且 det([T, B, N]) == +1
-    b = np.cross(n, t)
-    quats = _basis_columns_to_quaternions_xyzw(t, b, n)
+    return _basis_columns_to_quaternions_xyzw(t, np.cross(n, t), n)
 
-    # 向量化前缀积帧间半球对齐 (零 Python 帧循环): 保证相邻两帧 dot(q_t, q_{t-1}) >= 0
-    if quats.shape[0] > 1:
-        dots = np.einsum("fvk,fvk->fv", quats[1:], quats[:-1])
-        step_signs = np.where(dots < np.float32(0.0), np.int8(-1), np.int8(1))
-        cum_signs = np.cumprod(step_signs, axis=0, dtype=np.int8)
-        quats[1:] *= cum_signs[..., None].astype(np.float32)
 
+def _align_hemispheres(quats, previous_sign):
+    """保留首帧方向, 用帧间点积符号的前缀积将后续帧对齐到相邻半球"""
+    if quats.shape[0] <= 1:
+        return previous_sign
+    dots = np.einsum("fvk,fvk->fv", quats[1:], quats[:-1])
+    signs = np.where(dots < np.float32(0.0), np.int8(-1), np.int8(1))
+    if previous_sign is not None:
+        # 精确旋转 180 度时点积为零, 锚点本身无法传递符号, 沿用上块前缀积以匹配整块计算
+        np.copyto(signs[0], previous_sign, where=dots[0] == 0)
+    np.cumprod(signs, axis=0, dtype=np.int8, out=signs)
+    quats[1:] *= signs[..., None]
+    return signs[-1].copy()
+
+
+def build_tbn_quaternions_ue(normals_ue, tangents_ue=None, *, in_place=False, normalized=False):
+    """由每帧 UE 空间法线与可选切线构造绝对 TBN 朝向四元数, 保证 det=+1 与帧间半球对齐
+
+    normals_ue shape=(F, V, 3) 的 UE 空间法线数组
+    tangents_ue 可选同形状 UE 空间切线数组, 为 None 时自动生成正交切线
+    in_place 为 True 时可复用可写 float32 输入缓冲
+    normalized 为 True 表示输入已单位化, 跳过法线重复归一化, 仍处理零向量和共线切线
+    返回 shape=(F, V, 4) 的 float32 单位四元数 (qx, qy, qz, qw)
+    """
+    normals = np.asarray(normals_ue)
+    tangents = None if tangents_ue is None else np.asarray(tangents_ue)
+    if normals.ndim != 3 or normals.shape[-1] != 3:
+        raise ValueError("Normals must have shape (frames, vertices, 3)")
+    if tangents is not None and tangents.shape != normals.shape:
+        raise ValueError("Tangents and normals must have the same shape")
+    # 输入可能是同一数组的重叠视图, 原地投影会改写法线或尚未处理的块
+    if in_place and tangents is not None and np.may_share_memory(normals, tangents):
+        in_place = False
+
+    frames, vertices, _ = normals.shape
+    quats = np.empty((frames, vertices, 4), dtype=np.float32)
+    for v in range(0, vertices, _TBN_BLOCK_SIZE):
+        end_v = min(v + _TBN_BLOCK_SIZE, vertices)
+        frame_step = _TBN_BLOCK_SIZE // (end_v - v)
+        previous_sign = None
+        for f in range(0, frames, frame_step):
+            end_f = min(f + frame_step, frames)
+            block = np.s_[f:end_f, v:end_v]
+            quats[block] = _tbn_block(
+                normals[block],
+                None if tangents is None else tangents[block],
+                in_place=in_place,
+                normalized=normalized,
+            )
+            # 以上一块已对齐的末帧为锚点, 只修正当前块的符号
+            previous_sign = _align_hemispheres(quats[max(0, f - 1) : end_f, v:end_v], previous_sign)
     return quats
 
 

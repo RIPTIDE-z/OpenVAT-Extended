@@ -2,7 +2,7 @@
 
 Blender 自带的 extension install-file 出错时只打印信息, 退出码仍为 0, 所以安装结果由这里判定:
     1. 包里的每个文件都已安装且逐字节一致, 安装目录里没有包外的陈旧文件
-    2. 扩展在偏好设置里已启用, 并且注册成功
+    2. 扩展在偏好设置里已启用, 且实际生效的场景属性和算子归属于本扩展
 运行方式:
     <Blender 可执行文件> -b --python-exit-code 1 --python scripts/install_verify.py -- <扩展包>
 输出:
@@ -69,6 +69,48 @@ def compare_files(archive, root):
     return different, sorted(installed - packaged)
 
 
+def _owns_operator(cls):
+    """从当前生效的算子反查注册类, 不能只判断 bpy.ops 是否返回代理"""
+    category, name = cls.bl_idname.split(".")
+    try:
+        rna = getattr(getattr(bpy.ops, category), name).get_rna_type()
+    except (AttributeError, KeyError, RuntimeError):
+        return False
+    return (
+        cls.is_registered and bpy.types.Operator.bl_rna_get_subclass_py(rna.identifier, None) is cls
+    )
+
+
+def registration_errors(module):
+    """只检查已加载模块, 避免导入或重新注册掩盖安装时的失败"""
+    extension = sys.modules.get(module)
+    props = sys.modules.get(f"{module}.ui.props")
+    operators = sys.modules.get(f"{module}.ui.operators")
+    if not extension or not props or not operators:
+        return [f"{module} UI modules not loaded"]
+
+    # 类型相同的外部 IntProperty 也可能覆盖索引, 所以同时核对注册时的属性对象
+    scene = bpy.types.Scene
+    owned = getattr(extension, "_registered_properties", {})
+    errors = []
+    for name, kind, cls in (
+        ("vat_settings", "POINTER", props.VATSettings),
+        ("vat_anim_data", "COLLECTION", props.VATAnimEntry),
+        ("vat_anim_index", "INT", None),
+    ):
+        prop = scene.bl_rna.properties.get(name)
+        if (
+            prop is None
+            or prop.type != kind
+            or name not in owned
+            or getattr(scene, name, None) is not owned[name]
+            or (cls is not None and (not cls.is_registered or prop.fixed_type != cls.bl_rna))
+        ):
+            errors.append(f"Scene.{name}")
+    errors.extend(cls.bl_idname for cls in operators.classes if not _owns_operator(cls))
+    return errors
+
+
 def main():
     """解析命令行传入的扩展包路径, 依次校验文件内容与扩展启用注册状态"""
     # 取 Blender 命令行 "--" 之后的第一个脚本参数作为扩展 zip 路径
@@ -82,14 +124,19 @@ def main():
     # 通过 addon_utils.check 确认扩展在当前 Blender 配置中处于已启用且已加载状态
     module = f"bl_ext.user_default.{extension_id}"
     enabled, loaded = addon_utils.check(module)
+    errors = registration_errors(module)
     results = [
         check("installed files match the package", not different, ", ".join(different[:5])),
         check("no stale files left in the install", not extra, ", ".join(extra[:5])),
         check("extension is enabled and registered", enabled and loaded, module),
+        check(
+            "scene properties and operators belong to the extension", not errors, ", ".join(errors)
+        ),
     ]
     print(f"Installed {extension_id} {manifest['version']} at {root}", flush=True)
     if not all(results):
         sys.exit(1)
 
 
-main()
+if __name__ == "__main__":
+    main()

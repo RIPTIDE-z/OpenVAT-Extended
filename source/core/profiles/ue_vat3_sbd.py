@@ -15,6 +15,7 @@
 """
 
 import math
+from functools import lru_cache
 
 import numpy as np
 
@@ -40,8 +41,8 @@ def plan_layout(
     num_frames,
     *,
     encode_type="DEFAULT",
-    normal_mode=NORMAL_COMPRESSED_ALPHA,
-    use_single_row=True,
+    normal_mode=NORMAL_QUATERNION,
+    use_single_row=None,
     target_width=None,
 ):
     """按 UE VAT 3.0 SBD 协议规划贴图分辨率与正序 ascending + 帧交错 frame_major UVLayout
@@ -54,7 +55,21 @@ def plan_layout(
     target_width 可选定宽上限 (如 1024), 设置时采用精确高度 num_frames * num_wraps (v_pad == 1.0)
     返回 UVLayout 实例, 超出 8192 分辨率或 1980 折行上限时返回 None
     """
-    _ = encode_type, normal_mode
+    if (
+        num_frames < 2
+        or encode_type != "DEFAULT"
+        or normal_mode not in {NORMAL_COMPRESSED_ALPHA, NORMAL_QUATERNION}
+    ):
+        return None
+    if use_single_row is None and target_width is None:
+        target_width = 1024
+    if target_width == "AUTO":
+        # 各候选都先通过贴图尺寸与折行校验, 像素数相同时优先项目常用宽度
+        candidates = (
+            plan_layout(num_vertices, num_frames, use_single_row=False, target_width=w)
+            for w in (1024, 512, 2048, 256, 4096, 8192, None)
+        )
+        return min((a for a in candidates if a), key=lambda a: a.width * a.height, default=None)
     layout = plan_uv_layout(
         num_vertices,
         num_frames,
@@ -70,35 +85,47 @@ def plan_layout(
     return layout
 
 
+@lru_cache(maxsize=1)
+def _south_codes():
+    """南极附近投影奇异, 预计算局部方向到最近可解码格点的小表"""
+    codes = np.arange(1024, dtype=np.float32) / 1024
+    decoded, _ = decode_lambert_10bit_ue4(codes)
+    # 越界解码也会被 clamp 到 -1, 故用未裁剪的半径筛选合法码
+    grid = np.indices((32, 32), dtype=np.float32).reshape(2, -1) / 31.5 * 4 - 2
+    valid = (np.sum(grid * grid, axis=0) < 3.995) & (decoded[:, 2] < -0.55)
+    axis = (np.arange(65, dtype=np.float32) - 32) / 48
+    x, y = np.meshgrid(axis, axis, indexing="ij")
+    samples = np.stack([x, y, -np.sqrt(1 - x * x - y * y)], axis=-1)
+    scores = np.einsum("ijk,lk->ijl", samples, decoded[valid])
+    return codes[valid][scores.argmax(axis=-1)]
+
+
 def encode_lambert_10bit(normals_ue):
-    """将 UE 空间单位法线编码为 10-bit Lambert 压缩浮点 (写入 Position.A), 全域无 NaN
+    """将 UE 空间单位法线编码为 10-bit Lambert 压缩浮点 (写入 Position.A)
 
     normals_ue shape=(..., 3) 的 UE 空间单位法线数组
-    返回 shape=(...,) 的 float32 Alpha 数组, 经 EXR16/PNG16 往返后 UE4 解码 100% 无 NaN
+    返回 shape=(...,) 的 float32 Alpha 数组, 不适用于 8 位 Alpha
     """
     n = np.asarray(normals_ue, dtype=np.float32)
+    if n.size <= 3 * 65536:
+        return _lambert_block(n)
+    # 限制投影和量化暂存, 避免在整段动画上同时保留多张通道副本
+    values = n.reshape(-1, 3)
+    result = np.empty(len(values), dtype=np.float32)
+    for start in range(0, len(values), 65536):
+        result[start : start + 65536] = _lambert_block(values[start : start + 65536])
+    return result.reshape(n.shape[:-1])
+
+
+def _lambert_block(n):
+    """投影单个方向块, 南极区域改用有效码字"""
     nz = n[..., 2]
-    # 精确南极 (0, 0, -1) 处 8*nz+8 == 0, 需显式映射到安全南极边缘避免除零翻转至北极
-    south = nz < np.float32(-0.9995)
+    south = nz < np.float32(-0.75)
     inv_p = np.float32(1.0) / np.sqrt(
         np.maximum(np.float32(8.0) * nz + np.float32(8.0), np.float32(1e-6))
     )
     cx = n[..., 0] * inv_p
     cy = n[..., 1] * inv_p
-    if np.any(south):
-        cx = np.where(south, np.float32(0.0), cx)
-        cy = np.where(south, np.float32(-0.48), cy)
-
-    # 半径收缩至 0.485 并在量化后校验 f_dec < 3.995, 确保 UE4 sqrt(1 - dot/4) 在 float16 下绝对无 NaN
-    r = np.hypot(cx, cy)
-    over_r = r > np.float32(0.485)
-    if np.any(over_r):
-        scale = np.float32(0.485) / r[over_r]
-        cx = cx.copy()
-        cy = cy.copy()
-        cx[over_r] *= scale
-        cy[over_r] *= scale
-
     hi = np.clip(
         np.round((cx + np.float32(0.5)) * np.float32(31.5)), np.float32(0.0), np.float32(31.0)
     )
@@ -106,17 +133,12 @@ def encode_lambert_10bit(normals_ue):
         np.round((cy + np.float32(0.5)) * np.float32(31.5)), np.float32(0.0), np.float32(31.0)
     )
 
-    # 对极端格点做二次圆内校验, 越界格点向圆心 (15.5, 15.5) 回退 1 格
-    fx = hi * np.float32(4.0 / 31.5) - np.float32(2.0)
-    fy = lo * np.float32(4.0 / 31.5) - np.float32(2.0)
-    over = (fx * fx + fy * fy) >= np.float32(3.995)
-    if np.any(over):
-        hi[over] += np.where(hi[over] > np.float32(15.5), np.float32(-1.0), np.float32(1.0))
-        lo[over] += np.where(lo[over] > np.float32(15.5), np.float32(-1.0), np.float32(1.0))
-
-    hi *= np.float32(32.0 / 1024.0)
-    hi += lo * np.float32(1.0 / 1024.0)
-    return hi
+    # 其余单位法线投影半径至多 sqrt(1.75/8), 叠加半格量化仍在安全圆内
+    alpha = np.asarray((hi * 32 + lo) / 1024, dtype=np.float32)
+    if np.any(south):
+        xy = np.rint(n[south, :2] * 48).astype(np.int32) + 32
+        alpha[south] = _south_codes()[xy[:, 0], xy[:, 1]]
+    return alpha
 
 
 def decode_lambert_10bit_ue4(alpha):
@@ -184,6 +206,7 @@ def pack_ue_vat3_bounds(
     v_pad=1.0,
     is_hdr=True,
     split_pos=False,
+    texture_size=(8192, 8192),
 ):
     """按 SideFXLabs VAT 3.0 与 UE4 MF_VAT_SoftBodyDeformation 协议打包嵌入式 Bounds
 
@@ -194,6 +217,7 @@ def pack_ue_vat3_bounds(
     v_pad V 方向有效像素占比 (0..1]
     is_hdr True 为 HDR 真实浮点贴图, False 为 LDR [0, 1] 重映射贴图
     split_pos 是否启用双位置贴图
+    texture_size 贴图宽高, 按像素限制保护量, 避免大图串列或少解一帧
     返回 (bound_min_ue, bound_max_ue) 两个 3 元素 float 元组 (单位 cm)
     """
     # 所有轴先向外对齐到 10 cm 整数倍 (乘 0.1 后为整数), 留出小数位承载元数据
@@ -205,17 +229,13 @@ def pack_ue_vat3_bounds(
     bmax_y_10 = max(math.ceil(float(base_max_ue[1]) / 10.0), bmin_y_10 + 1)
     bmax_z_10 = max(math.ceil(float(base_max_ue[2]) / 10.0), bmin_z_10 + 1)
 
-    # BMin.x 存 V_pad, BMin.y 存 U_pad, BMin.z 存 num_rows % 100
-    # 当小数部分恰为 0 (如 u_pad/v_pad == 1.0 或 rows_low == 0) 时扣减 2e-4 (0.002 cm),
-    # 足以抵御 UE FBox (Origin - Extent) 在数千米跨度下的 float32 舍入误差, 防止 ceil() 跳整数
-    v_frac = 1.0 - float(v_pad)
-    u_frac = 1.0 - float(u_pad)
+    # 满幅时向整数内侧偏移至多 1/4 像素, 给 FBX 与 FBox 舍入各留余量
+    width, height = texture_size
+    if min(width, height) <= 0 or not (0 < u_pad <= 1 and 0 < v_pad <= 1):
+        raise ValueError("无效的 UE 贴图尺寸或有效占比")
+    v_frac = max(1.0 - float(v_pad), min(2e-4, 0.25 / height))
+    u_frac = max(1.0 - float(u_pad), min(2e-4, 0.25 / width))
     rows_low = num_rows % 100
-    eps_10 = 2e-4
-    if v_frac < eps_10:
-        v_frac = eps_10
-    if u_frac < eps_10:
-        u_frac = eps_10
     z_frac = rows_low * 0.01 if rows_low > 0 else 1e-3
 
     bound_min = (
@@ -235,23 +255,24 @@ def pack_ue_vat3_bounds(
 
 
 def decode_ue_vat3_bounds(bound_min, bound_max, tex_height):
-    """按 UE4 MF_VAT_SoftBodyDeformation 完全相同的数学节点反向解析 Bounds 元数据
+    """按 UE4 MF_VAT_SoftBodyDeformation 的单精度计算顺序解析 Bounds 元数据
 
     bound_min (x, y, z) UE Bounds 最小值 (cm)
     bound_max (x, y, z) UE Bounds 最大值 (cm)
     tex_height 贴图像素高度
     返回 包含 is_hdr、u_pad、v_pad、num_rows、num_frames 的字典
     """
-    bmin = [v * 0.1 for v in bound_min]
-    bmax = [v * 0.1 for v in bound_max]
+    # HLSL 浮点乘法在 ceil 前已舍入, 不能用 Python 双精度近似整数边界
+    bmin = (np.asarray(bound_min, dtype=np.float32) * np.float32(0.1)).tolist()
+    bmax = (np.asarray(bound_max, dtype=np.float32) * np.float32(0.1)).tolist()
 
-    v_pad = 1.0 - (math.ceil(bmin[0]) - bmin[0])
-    u_pad = 1.0 - (math.ceil(bmin[1]) - bmin[1])
-    rows_low = round((math.ceil(bmin[2]) - bmin[2]) * 100.0)
+    fractions = np.asarray([math.ceil(x) - x for x in bmin], dtype=np.float32)
+    v_pad, u_pad = (1 - fractions[:2]).tolist()
+    rows_low = round(float(fractions[2] * np.float32(100)))
 
-    frac_max_y = bmax[1] - math.floor(bmax[1])
-    is_hdr = frac_max_y >= 0.5
-    code_100 = round(frac_max_y * 100.0)
+    frac_max_y = np.float32(bmax[1] - math.floor(bmax[1]))
+    is_hdr = bool(frac_max_y >= 0.5)
+    code_100 = round(float(frac_max_y * np.float32(100)))
     if (code_100 % 25) < 0.05 or (code_100 % 10) < 0.05:
         hundreds = 0
     else:
@@ -259,7 +280,9 @@ def decode_ue_vat3_bounds(bound_min, bound_max, tex_height):
         hundreds = step - (step // 10)
 
     num_rows = int(rows_low + hundreds * 100)
-    num_frames = round(tex_height * v_pad) / num_rows if num_rows > 0 else float("nan")
+    num_frames = (
+        round(float(np.float32(tex_height * v_pad))) / num_rows if num_rows > 0 else float("nan")
+    )
     return {
         "is_hdr": is_hdr,
         "u_pad": u_pad,
@@ -281,8 +304,62 @@ def _compute_active_ratios(uv_layout, num_vertices):
     return active_w / uv_layout.width, active_h / uv_layout.height
 
 
+def _validate_addresses(layout, num_verts, bounds, hdr):
+    """逐列和逐活动行检查半像素边界, 不分配顶点数乘帧数的索引表"""
+    d = decode_ue_vat3_bounds(*bounds, layout.height)
+    w, h = layout.width, layout.height
+    u, v = _compute_active_ratios(layout, num_verts)
+    if (
+        d["num_rows"] != layout.num_wraps
+        or d["num_frames"] != layout.num_frames
+        or d["is_hdr"] != hdr
+        or abs(d["u_pad"] - u) * w >= 0.49
+        or abs(d["v_pad"] - v) * h >= 0.49
+    ):
+        raise ValueError("Bounds 精度不足, 无法准确还原帧数或像素中心, 请调整排布或关闭内嵌 Bounds")
+    cols = np.arange(min(num_verts, w), dtype=np.int32)
+    xs = compute_loop_uvs(cols, num_verts, layout)[::2]
+    wraps = np.arange(layout.num_wraps, dtype=np.int32)
+    ys = 1 - compute_loop_uvs(wraps * w, num_verts, layout)[1::2]
+    offset = np.arange(layout.num_frames, dtype=np.float32)[:, None] / layout.num_frames
+    rows = (ys + offset) * np.float32(d["v_pad"]) * h
+    if (
+        np.any(ys >= 0.9)
+        or not np.array_equal(np.floor(xs * np.float32(d["u_pad"]) * w), cols)
+        or not np.array_equal(np.floor(rows.ravel()), np.arange(rows.size))
+    ):
+        raise ValueError("UE VAT 寻址偏离目标像素, 请调整宽度或减少帧数")
+    return d
+
+
+def _projected_bounds(config, info):
+    """估算 FBX 往返和扩展后 FBox 精度; 导入器仍须检查引擎实际结果"""
+    lo, hi = np.asarray([info["norm_bmin"], info["norm_bmax"]], dtype=np.float32)
+    if not config.embed_bounds_geo:
+        return lo, hi
+    scale = np.float32(config.fbx_unit_scale or 100)
+    lo = lo / scale * scale
+    hi = hi / scale * scale
+    if info["is_hdr"]:
+        lo -= np.ceil(np.maximum(0, -info["delta_min_ue"]) / 10) * 10
+        hi += np.ceil(np.maximum(0, info["delta_max_ue"]) / 10) * 10
+    center = (hi + lo) * 0.5
+    extent = (hi - lo) * 0.5
+    return center - extent, center + extent
+
+
+def _quantize(samples, fmt):
+    """按目标文件位深仿真, 平台最终纹理精度由 UE 端另行确认"""
+    if fmt == "EXR32":
+        return samples
+    if fmt == "EXR16":
+        return samples.astype(np.float16).astype(np.float32)
+    levels = 255 if fmt == "PNG8" else 65535
+    return (np.rint(samples.astype(np.float64) * levels) / levels).astype(np.float32)
+
+
 def _offline_validate(deltas_ue, normals_ue, pos_canvas, rot_canvas, uv_layout, options):
-    """按 UE4 MF_VAT_SoftBodyDeformation 完整着色器路径仿真解码首/中/尾帧, 写入 *.vat.json
+    """按源文件精度抽检首/中/尾帧的整数帧采样, 不替代 UE 平台纹理和插值验收
 
     完整走通 compute_loop_uvs -> FBX V 翻转 -> decode_ue_vat3_bounds -> SampleU/SampleV
     近邻采样 -> 位置与法线还原, 避免编码/校验循环自证
@@ -303,9 +380,8 @@ def _offline_validate(deltas_ue, normals_ue, pos_canvas, rot_canvas, uv_layout, 
     uv1_v_ue = np.float32(1.0) - uv_flat[1::2]
 
     # 2. 按 UE4 HLSL 从打包 Bounds 解出 U_pad / V_pad / N_frames / is_hdr (经 float32 舍入模拟 FBX)
-    bmin_f32 = tuple(float(np.float32(v)) for v in options["norm_bmin"])
-    bmax_f32 = tuple(float(np.float32(v)) for v in options["norm_bmax"])
-    decoded_b = decode_ue_vat3_bounds(bmin_f32, bmax_f32, uv_layout.height)
+    decoded_b = options["decoded"]
+    fmt = options["format"]
     is_hdr = decoded_b["is_hdr"]
     u_pad = np.float32(decoded_b["u_pad"])
     v_pad = np.float32(decoded_b["v_pad"])
@@ -329,9 +405,8 @@ def _offline_validate(deltas_ue, normals_ue, pos_canvas, rot_canvas, uv_layout, 
             uv_layout.height - 1,
         )
         rows_bl = (uv_layout.height - 1) - rows_ue
-        sampled_pos = pos_canvas[rows_bl, cols, :]
-        # 模拟 EXR16 半精度往返以便真实反映目标贴图精度
-        pos_rgb = sampled_pos[:, :3].astype(np.float16).astype(np.float32)
+        sampled_pos = _quantize(pos_canvas[rows_bl, cols, :], fmt)
+        pos_rgb = sampled_pos[:, :3]
         dec_delta = pos_rgb if is_hdr else bmin_arr + pos_rgb * (bmax_arr - bmin_arr)
         gt_delta = (
             deltas_ue[f_idx, vert_indices]
@@ -339,15 +414,20 @@ def _offline_validate(deltas_ue, normals_ue, pos_canvas, rot_canvas, uv_layout, 
             else deltas_ue[f_idx]
         )
         err = float(np.abs(dec_delta - gt_delta).max())
+        if not math.isfinite(err):
+            raise ValueError(f"第 {f_idx + 1} 帧位置解码非有限")
         max_pos_err = max(max_pos_err, err)
 
         if use_compressed_alpha:
-            alpha_f16 = sampled_pos[:, 3].astype(np.float16)
-            dec_nrm, nans = decode_lambert_10bit_ue4(alpha_f16)
+            dec_nrm, nans = decode_lambert_10bit_ue4(sampled_pos[:, 3])
             total_nans += nans
         else:
-            q_raw = rot_canvas[rows_bl, cols, :].astype(np.float16).astype(np.float32)
+            q_raw = _quantize(rot_canvas[rows_bl, cols, :], fmt)
             q = q_raw if is_hdr else q_raw * np.float32(2.0) - np.float32(1.0)
+            if not np.allclose(
+                np.einsum("ij,ij->i", q, q), 1, atol=0.02 if fmt == "PNG8" else 0.002
+            ):
+                raise ValueError(f"第 {f_idx + 1} 帧四元数不是有效的单位旋转")
             dec_nrm = rotate_vector_by_quat(q, (0.0, 0.0, 1.0))
 
         dec_len = np.linalg.norm(dec_nrm, axis=-1, keepdims=True)
@@ -358,9 +438,15 @@ def _offline_validate(deltas_ue, normals_ue, pos_canvas, rot_canvas, uv_layout, 
             else normals_ue[f_idx]
         )
         dots = np.sum(dec_unit * gt_nrm, axis=-1)
+        if not np.isfinite(dots).all():
+            raise ValueError(f"第 {f_idx + 1} 帧法线解码非有限")
         min_nrm_dot = min(min_nrm_dot, float(dots.min()))
 
+    if total_nans or min_nrm_dot < (0.94 if use_compressed_alpha else 0.999):
+        raise ValueError("UE VAT 离线解码出现无效法线或方向偏差过大")
     return {
+        "precision": fmt,
+        "addressing": "all_active_rows_and_columns",
         "sampled_frames": [f + 1 for f in sample_frames],
         "sampled_vertices": int(vert_indices.shape[0]),
         "max_position_error_cm": round(max_pos_err, 5),
@@ -373,10 +459,10 @@ def _build_metadata_json(config, uv_layout, info, validation):
     """组装自描述 *.vat.json 清单, 供 UE4/UE5 参数化导入脚本直接消费"""
     delta_min_ue = info["delta_min_ue"]
     delta_max_ue = info["delta_max_ue"]
-    pos_ext = [round(max(0.0, float(v)), 4) for v in delta_max_ue]
-    neg_ext = [round(max(0.0, -float(v)), 4) for v in delta_min_ue]
+    pos_ext = [max(0.0, float(v)) for v in delta_max_ue]
+    neg_ext = [max(0.0, -float(v)) for v in delta_min_ue]
     # 未显式定义动画片段时与项目母材质 M_SBD_VAT 保持一致 (Auto Playback = True)
-    looping_any = any(clip.looping for clip in config.animations) if config.animations else True
+    auto_play = all(clip.looping for clip in config.animations)
     use_compressed = info["use_compressed"]
     is_hdr = info["is_hdr"]
 
@@ -408,24 +494,30 @@ def _build_metadata_json(config, uv_layout, info, validation):
 
     mesh_ext = "fbx" if config.mesh_format == "FBX" else config.mesh_format.lower()
     use_legacy = not config.embed_bounds_geo
-    active_bmin = info["legacy_bmin"] if use_legacy else info["embed_bmin"]
-    active_bmax = info["legacy_bmax"] if use_legacy else info["embed_bmax"]
+    active_bmin = info["norm_bmin"]
+    active_bmax = info["norm_bmax"]
 
     return {
         "schema_version": "1.0",
         "protocol": "houdini_vat3_sbd",
+        "frame_count": config.num_frames,
+        "frame_start": config.frame_start,
+        "frame_end": config.frame_end,
         "coordinate_system": {
             "target": "unreal",
             "handedness": "left",
             "up_axis": "Z",
-            "unit_scale": float(config.unit_scale),
+            "unit_scale": float(config.unit_scale or config.fbx_unit_scale or 100),
+            "fbx_unit_scale": float(config.fbx_unit_scale or 100),
         },
         "mesh": {
-            "file": f"{config.output_name}.{mesh_ext}",
+            "file": f"{config.output_name}.{mesh_ext}" if config.export_mesh else None,
             "vertex_count": info["num_verts"],
             "vat_uv_channel": 1,
             "vertex_order": uv_layout.vertex_order,
-            "rest_frame": config.frame_start,
+            "row_layout": uv_layout.row_layout,
+            "proxy_method": config.proxy_method,
+            "rest_frame": config.frame_start if config.rest_frame is None else config.rest_frame,
             "embedded_bounds_geo": config.embed_bounds_geo,
             "positive_bounds_extension": pos_ext,
             "negative_bounds_extension": neg_ext,
@@ -450,10 +542,10 @@ def _build_metadata_json(config, uv_layout, info, validation):
             "ue_vat3_sbd": {
                 "Houdini FPS": float(config.fps),
                 "Display Frame": 1.0,
-                "Bound Min": list(info["legacy_bmin"]),
-                "Bound Max": list(info["legacy_bmax"]),
+                "Bound Min": list(info["legacy_bmin"] if is_hdr else active_bmin),
+                "Bound Max": list(info["legacy_bmax"] if is_hdr else active_bmax),
                 "static_switches": {
-                    "Auto Playback": looping_any,
+                    "Auto Playback": auto_play,
                     "Support Legacy Parameters and Instancing": use_legacy,
                     "Compressed Normals Are in Position Alpha": use_compressed,
                     "Use Compressed Normals": use_compressed,
@@ -465,7 +557,56 @@ def _build_metadata_json(config, uv_layout, info, validation):
     }
 
 
-def encode(config, captured, uv_layout, *, in_place=True):
+def _bounds_info(config, captured, layout, deltas):
+    """分别处理位移重映射、静态基准和实际动画包络, 避免 LDR 剔除运动顶点"""
+    num_verts = deltas.shape[1]
+    hdr = config.image_format.startswith("EXR")
+    u, v = _compute_active_ratios(layout, num_verts)
+    lo, hi = deltas.min(axis=(0, 1)), deltas.max(axis=(0, 1))
+    if not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+        raise ValueError("UE 单位换算后位移超出浮点范围")
+    if config.image_format == "EXR16" and max(hi.max(), -lo.min()) > 65504:
+        raise ValueError("位移超出 EXR16 可表示的 ±65504 cm 范围")
+    opts = {"u_pad": u, "v_pad": v, "is_hdr": hdr, "texture_size": (layout.width, layout.height)}
+    zero = (0.0, 0.0, 0.0)
+    legacy = pack_ue_vat3_bounds(zero if hdr else lo, zero if hdr else hi, layout.num_wraps, **opts)
+    active = legacy
+    if config.embed_bounds_geo:
+        if captured.rest_positions is None:
+            raise ValueError("网格内嵌 Bounds 需要静态基准坐标")
+        rest = blender_to_ue_positions(
+            captured.rest_positions, unit_scale=config.fbx_unit_scale or 100.0
+        )
+        low, high = rest.min(axis=0), rest.max(axis=0)
+        if not hdr:
+            # LDR 用同一组上下界还原位移并进行剔除, 按点求和比叠加两个独立极值更紧
+            low = np.minimum(low, lo)
+            high = np.maximum(high, hi)
+            for frame in deltas:
+                posed = rest + frame
+                low = np.minimum(low, posed.min(axis=0))
+                high = np.maximum(high, posed.max(axis=0))
+        active = pack_ue_vat3_bounds(low, high, layout.num_wraps, **opts)
+    info = {
+        "num_verts": num_verts,
+        "delta_min_ue": lo,
+        "delta_max_ue": hi,
+        "legacy_bmin": legacy[0],
+        "legacy_bmax": legacy[1],
+        "norm_bmin": active[0],
+        "norm_bmax": active[1],
+        "u_pad": u,
+        "v_pad": v,
+        "is_hdr": hdr,
+        "format": config.image_format,
+        "use_compressed": config.normal_mode == NORMAL_COMPRESSED_ALPHA,
+    }
+    _validate_addresses(layout, num_verts, active, hdr)
+    info["decoded"] = _validate_addresses(layout, num_verts, _projected_bounds(config, info), hdr)
+    return info
+
+
+def encode(config, captured, uv_layout, *, in_place=False):
     """按 UE4/UE5 Houdini VAT 3.0 SBD 协议编码位置、法线/四元数贴图与自描述 *.vat.json
 
     config BakeConfig 烘焙配置
@@ -474,67 +615,38 @@ def encode(config, captured, uv_layout, *, in_place=True):
     in_place 为 True 时直接原地翻转并缩放 captured 的位移/法线/切线缓冲, 减少峰值内存占用
     返回 EncodedVAT 标准化产物
     """
+    if (
+        config.protocol != "ue_vat3_sbd"
+        or uv_layout is None
+        or (
+            uv_layout.row_layout != "frame_major"
+            or uv_layout.vertex_order != "ascending"
+            or uv_layout.num_wraps > 1980
+            or uv_layout.num_frames * uv_layout.num_wraps > uv_layout.height
+        )
+    ):
+        raise ValueError("UE VAT 3.0 排布不合法")
+    captured.validate(config, uv_layout, in_place=in_place)
+    fbx_scale = float(config.fbx_unit_scale or 100)
     deltas_ue = blender_to_ue_positions(
-        captured.deltas, unit_scale=config.unit_scale, in_place=in_place
+        captured.deltas, unit_scale=config.unit_scale or fbx_scale, in_place=in_place
     )
+    pack_info = _bounds_info(config, captured, uv_layout, deltas_ue)
     normals_ue = blender_to_ue_vectors(captured.normals, in_place=in_place)
-    num_verts = deltas_ue.shape[1]
-
-    is_hdr = "EXR" in config.image_format.upper()
-    use_compressed = config.normal_mode != NORMAL_QUATERNION
-    u_pad, v_pad = _compute_active_ratios(uv_layout, num_verts)
-
-    delta_min_ue = deltas_ue.min(axis=(0, 1))
-    delta_max_ue = deltas_ue.max(axis=(0, 1))
-
-    # Legacy 标量参数的 Bounds 只需包裹位移范围 (HDR 下为轻量占位, LDR 下为真实位移范围)
-    legacy_base_min = (0.0, 0.0, 0.0) if is_hdr else tuple(float(v) for v in delta_min_ue)
-    legacy_base_max = (0.0, 0.0, 0.0) if is_hdr else tuple(float(v) for v in delta_max_ue)
-    legacy_bmin, legacy_bmax = pack_ue_vat3_bounds(
-        legacy_base_min,
-        legacy_base_max,
-        uv_layout.num_wraps,
-        u_pad=u_pad,
-        v_pad=v_pad,
-        is_hdr=is_hdr,
-    )
-
-    # 嵌入 FBX 网格的 Bounds 必须严格包住静止网格本身 (按实际 FBX 导出单位倍率换算到 UE 厘米)
-    fbx_scale = float(config.fbx_unit_scale)
-    if captured.rest_positions is not None:
-        rest_ue = blender_to_ue_positions(captured.rest_positions, unit_scale=fbx_scale)
-        rest_min_ue = rest_ue.min(axis=0)
-        rest_max_ue = rest_ue.max(axis=0)
-        embed_base_min = np.minimum(rest_min_ue, delta_min_ue) if not is_hdr else rest_min_ue
-        embed_base_max = np.maximum(rest_max_ue, delta_max_ue) if not is_hdr else rest_max_ue
-    else:
-        embed_base_min = legacy_base_min
-        embed_base_max = legacy_base_max
-
-    embed_bmin, embed_bmax = pack_ue_vat3_bounds(
-        embed_base_min,
-        embed_base_max,
-        uv_layout.num_wraps,
-        u_pad=u_pad,
-        v_pad=v_pad,
-        is_hdr=is_hdr,
-    )
-
-    # 确定 LDR 归一化使用的实际 Bounds (非 Legacy 时与网格内嵌 Bounds 一致)
-    norm_bmin = embed_bmin if config.embed_bounds_geo else legacy_bmin
-    norm_bmax = embed_bmax if config.embed_bounds_geo else legacy_bmax
-
-    if is_hdr:
-        pos_rgb = deltas_ue
-    else:
-        bmin_f32 = np.asarray(norm_bmin, dtype=np.float32)
-        bspan_f32 = np.asarray(norm_bmax, dtype=np.float32) - bmin_f32
-        safe_span = np.where(bspan_f32 != np.float32(0.0), bspan_f32, np.float32(1.0))
-        pos_rgb = np.clip((deltas_ue - bmin_f32) / safe_span, np.float32(0.0), np.float32(1.0))
+    is_hdr = pack_info["is_hdr"]
+    use_compressed = pack_info["use_compressed"]
+    norm_bmin, norm_bmax = pack_info["norm_bmin"], pack_info["norm_bmax"]
 
     pos_canvas = np.zeros((uv_layout.height, uv_layout.width, 4), dtype=np.float32)
     pos_canvas[..., 3] = np.float32(1.0)
-    scatter_frames_interleaved(pos_canvas, pos_rgb, uv_layout, slice(0, 3))
+    scatter_frames_interleaved(pos_canvas, deltas_ue, uv_layout, slice(0, 3))
+    if not is_hdr:
+        # 在结果画布上归一化, 保留原始位移供独立误差比较
+        rgb = pos_canvas[..., :3]
+        low = np.asarray(norm_bmin, dtype=np.float32)
+        rgb -= low
+        rgb /= np.asarray(norm_bmax, dtype=np.float32) - low
+        np.clip(rgb, 0, 1, out=rgb)
 
     ext = ".exr" if is_hdr else ".png"
     # 定宽 CustomSize 模式下在贴图名自动附加 _CustomSize 标记, 匹配项目 UE AssetCheck 的非 POT 豁免规范
@@ -570,7 +682,8 @@ def encode(config, captured, uv_layout, *, in_place=True):
             if captured.tangents is not None
             else None
         )
-        quats = build_tbn_quaternions_ue(normals_ue, tangents_ue, in_place=in_place)
+        # 转换后的数组已是本次编码独占的单位向量
+        quats = build_tbn_quaternions_ue(normals_ue, tangents_ue, in_place=True, normalized=True)
         if not is_hdr:
             # LDR 模式下直接原地重映射 [-1, 1] -> [0, 1], 避免分配第二份 (F, V, 4) 缓冲
             quats *= np.float32(0.5)
@@ -578,6 +691,7 @@ def encode(config, captured, uv_layout, *, in_place=True):
 
         rot_canvas = np.zeros((uv_layout.height, uv_layout.width, 4), dtype=np.float32)
         scatter_frames_interleaved(rot_canvas, quats, uv_layout, slice(0, 4))
+        del quats
 
         rot_filename = f"{tex_prefix}_rot{ext}"
         textures.append(
@@ -601,23 +715,7 @@ def encode(config, captured, uv_layout, *, in_place=True):
             )
         )
 
-    pack_info = {
-        "num_verts": num_verts,
-        "delta_min_ue": delta_min_ue,
-        "delta_max_ue": delta_max_ue,
-        "legacy_bmin": legacy_bmin,
-        "legacy_bmax": legacy_bmax,
-        "embed_bmin": embed_bmin,
-        "embed_bmax": embed_bmax,
-        "norm_bmin": norm_bmin,
-        "norm_bmax": norm_bmax,
-        "u_pad": u_pad,
-        "v_pad": v_pad,
-        "is_hdr": is_hdr,
-        "use_compressed": use_compressed,
-        "pos_filename": pos_filename,
-        "rot_filename": rot_filename,
-    }
+    pack_info.update(pos_filename=pos_filename, rot_filename=rot_filename)
     validation = _offline_validate(
         deltas_ue, normals_ue, pos_canvas, rot_canvas, uv_layout, pack_info
     )
@@ -627,8 +725,8 @@ def encode(config, captured, uv_layout, *, in_place=True):
     extra = {}
     if config.embed_bounds_geo:
         tri_size_cm = 0.01
-        bx0, by0, bz0 = embed_bmin
-        bx1, by1, bz1 = embed_bmax
+        bx0, by0, bz0 = norm_bmin
+        bx1, by1, bz1 = norm_bmax
         # 最小角三角形向包络盒内部 (+X/+Y) 延伸, 最大角三角形向包络盒内部 (-X/-Y) 延伸
         min_tri_ue = (
             (bx0, by0, bz0),

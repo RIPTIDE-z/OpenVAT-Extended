@@ -3,6 +3,7 @@
 
 """UI 与算子共享的前置校验与布局规划辅助 - 解耦 panels 与 operators 的反向依赖"""
 
+import math
 from pathlib import Path
 
 import bpy
@@ -79,7 +80,30 @@ def effective_encode_type(settings):
 
 def effective_normal_mode(settings):
     """返回当前协议下生效的法线编码模式"""
-    return settings.ue_normal_mode if is_ue_vat3(settings) else settings.vat_normal_encoding
+    if is_ue_vat3(settings):
+        return settings.ue_normal_mode
+    return "NONE" if settings.encode_type == "CUSTOM" else settings.vat_normal_encoding
+
+
+def effective_rip_edges(settings):
+    """无输出法线时不拆边, 避免隐藏选项改变自定义属性的顶点索引"""
+    return effective_normal_mode(settings) != "NONE" and settings.rip_edges
+
+
+def supports_no_remap(settings):
+    """只允许标准 OpenVAT 位移贴图输出 EXR32 原值"""
+    return (
+        settings.vat_protocol == "openvat"
+        and settings.encode_type == "DEFAULT"
+        and settings.image_format == "EXR32"
+    )
+
+
+def effective_custom_attrs(settings):
+    """非自定义模式不读取上次扫描留下的动态枚举值"""
+    if effective_encode_type(settings) != "CUSTOM":
+        return ("NONE", "NONE", "NONE")
+    return settings.custom_attr_1, settings.custom_attr_2, settings.custom_attr_3
 
 
 def effective_layout_args(settings):
@@ -88,10 +112,94 @@ def effective_layout_args(settings):
         mode = getattr(settings, "ue_layout_mode", "CUSTOM_WIDTH")
         if mode == "SINGLE_ROW":
             return True, None
+        if mode == "AUTO":
+            return False, "AUTO"
         if mode == "CUSTOM_WIDTH":
             return False, int(getattr(settings, "ue_target_width", "1024"))
         return False, None
     return settings.use_single_row, None
+
+
+def validate_frame_range(scene):
+    """统一帧范围控件和烘焙按钮的错误提示"""
+    if scene.frame_end < scene.frame_start:
+        return ("End frame must not be before start frame", {})
+    if is_ue_vat3(scene.vat_settings) and scene.frame_end == scene.frame_start:
+        return ("UE VAT 3.0 requires at least 2 frames (End Frame > Start Frame)", {})
+    return None
+
+
+def validate_animation_clips(scene):
+    """直接检查场景片段, 轮询时不复制配置或采集网格"""
+    seen = set()
+    for clip in scene.vat_anim_data:
+        name = clip.name.strip()
+        if not name:
+            return ("Animation clip name cannot be empty", {})
+        if name in seen:
+            return ("Duplicate animation clip name: {name}", {"name": name})
+        seen.add(name)
+        if not scene.frame_start <= clip.start_frame <= clip.end_frame <= scene.frame_end:
+            return ("Invalid frame range for animation clip: {name}", {"name": name})
+        if not math.isfinite(clip.framerate) or clip.framerate <= 0:
+            return ("Invalid framerate for animation clip: {name}", {"name": name})
+    return None
+
+
+def is_custom_attr_name(name):
+    """过滤空名称、通道占位名和 OpenVAT 清单保留键"""
+    if not name or not name.strip() or name.upper() == "NONE":
+        return False
+    return name not in {"animations", "channels", "os-remap", "_openvat"}
+
+
+def validate_mesh_attributes(mesh, attr_names):
+    """按名称查询最多三个通道, 避免把同名的面属性或向量误当作浮点顶点属性"""
+    invalid = []
+    for name in attr_names:
+        if name == "NONE":
+            continue
+        attr = mesh.attributes.get(name)
+        if attr is None or attr.domain != "POINT" or attr.data_type != "FLOAT":
+            invalid.append(name)
+    if invalid:
+        return (
+            "Missing or invalid float point attributes: {names}. Rescan.",
+            {"names": ", ".join(invalid)},
+        )
+    return None
+
+
+def _validate_custom_settings(context, settings):
+    """检查属性通道合法性, 修改器生成的属性留到执行时在求值网格上核对"""
+    if settings.proxy_method == "SELECTED_OBJECT":
+        return ("Custom attributes do not support a selected proxy", {})
+    attrs = effective_custom_attrs(settings)
+    selected = [name for name in attrs if name != "NONE"]
+    if not selected:
+        return ("Select at least one custom attribute to encode", {})
+    if any(not is_custom_attr_name(name) for name in selected):
+        return ("Invalid or reserved custom attribute name. Rescan.", {})
+    if len(set(selected)) != len(selected):
+        return ("Choose a different attribute for each RGB channel", {})
+    obj = get_active_object(context)
+    if any(mod.show_viewport for mod in obj.modifiers):
+        return None
+    return validate_mesh_attributes(obj.data, attrs)
+
+
+def _validate_encoding(context, settings):
+    """只检查当前协议生效的控件, 切换协议时忽略其他模式遗留的值"""
+    if is_ue_vat3(settings):
+        if settings.image_format == "PNG8" and settings.ue_normal_mode == "COMPRESSED_ALPHA":
+            return ("PNG8 cannot store 10-bit normals. Use PNG16, EXR or Quaternion.", {})
+        if settings.export_mesh and settings.mesh_format != "FBX":
+            return ("UE VAT 3.0 mesh export requires FBX", {})
+    if effective_encode_type(settings) == "CUSTOM":
+        return _validate_custom_settings(context, settings)
+    if settings.proxy_method == "SELECTED_OBJECT":
+        return _validate_custom_proxy_poll(context, settings)
+    return None
 
 
 def _validate_target(context, settings):
@@ -148,27 +256,13 @@ def validate_encode_state(context):
     if getattr(context, "mode", "OBJECT") != "OBJECT":
         return ("Switch to Object Mode before encoding", {})
 
-    target_err = _validate_target(context, settings)
-    if target_err is not None:
-        return target_err
-
-    if scene.frame_end < scene.frame_start:
-        return ("End frame must not be before start frame", {})
-    if is_ue_vat3(settings) and scene.frame_end <= scene.frame_start:
-        return ("UE VAT 3.0 requires at least 2 frames (End Frame > Start Frame)", {})
-
-    enc_type = effective_encode_type(settings)
-    if enc_type == "DEFAULT" and settings.proxy_method == "SELECTED_OBJECT":
-        proxy_err = _validate_custom_proxy_poll(context, settings)
-        if proxy_err is not None:
-            return proxy_err
-
-    if enc_type == "CUSTOM":
-        attrs = (settings.custom_attr_1, settings.custom_attr_2, settings.custom_attr_3)
-        if all(not name or name == "NONE" for name in attrs):
-            return ("Select at least one custom attribute to encode", {})
-
-    return validate_output_directory(context)
+    return (
+        _validate_target(context, settings)
+        or validate_frame_range(scene)
+        or _validate_encoding(context, settings)
+        or validate_animation_clips(scene)
+        or validate_output_directory(context)
+    )
 
 
 def plan_settings_layout(settings, num_vertices, num_frames, protocol=None):
@@ -178,7 +272,7 @@ def plan_settings_layout(settings, num_vertices, num_frames, protocol=None):
     num_vertices 待编码顶点数
     num_frames 待编码总帧数
     protocol 可选编码协议 ID, 为 None 时自动读取 settings.vat_protocol
-    返回 UVLayout 实例, 超出多行上限时返回 None
+    返回 UVLayout 实例, 找不到可用排布时返回 None
     """
     active_protocol = protocol or getattr(settings, "vat_protocol", "openvat")
     profile = get_profile(active_protocol)

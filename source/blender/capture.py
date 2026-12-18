@@ -4,15 +4,16 @@
 
 """Blender 几何封装与单遍 depsgraph 动画数据采集 (不依赖 ui/)"""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import bpy
 import numpy as np
 
 from ..core.contracts import CapturedAnimation
-from .helpers import apply_modifier, get_evaluated_mesh, read_point_float_attribute
+from .helpers import get_evaluated_mesh, read_point_float_attribute
 
-# 存放预览对象与临时封装对象的场景集合名称
+# 预览对象的场景集合名称, 临时物体仅链接到当前场景根部
 PREVIEW_COLLECTION = "OpenVATPreview"
 
 
@@ -98,24 +99,48 @@ def create_geo_nodes_bake(
     返回 新创建的 _ovbake 临时物体
     """
     scene = context.scene
-    if not use_collection and source_obj is None:
+    # 不把外部目标临时挂到当前场景, 在分配任何临时数据前拒绝跨场景输入
+    collection = None
+    if use_collection:
+        collection = bpy.data.collections.get(collection_name)
+        if collection is None:
+            raise ValueError(f"Collection '{collection_name}' not found")
+        if collection not in scene.collection.children_recursive:
+            raise ValueError(f"Collection '{collection_name}' is outside the current scene")
+    elif source_obj is None:
         raise RuntimeError("No active object selected")
+    elif source_obj not in scene.objects.values():
+        raise ValueError(f"Object '{source_obj.name}' is outside the current scene")
 
     base_name = collection_name if use_collection else source_obj.name
     bake_name = f"{base_name}_ovbake"
 
-    # 创建空网格载体并挂载新建几何节点组
+    # 返回前所有数据块归本函数所有, 名称可能被截断或自动加后缀, 回滚只认实际引用
     mesh = bpy.data.meshes.new(f"{bake_name}_mesh")
-    obj = bpy.data.objects.new(bake_name, mesh)
-    scene.collection.objects.link(obj)
+    obj = node_group = init_mesh = None
+    try:
+        obj = bpy.data.objects.new(bake_name, mesh)
+        scene.collection.objects.link(obj)
+        node_group = bpy.data.node_groups.new(f"{bake_name}_group", "GeometryNodeTree")
+        mod = obj.modifiers.new(name="GeometryNodes", type="NODES")
+        mod.node_group = node_group
+        _wire_bake_nodes(node_group, source_obj, collection, transform_space, split_hard_edges)
 
-    node_group = bpy.data.node_groups.new(f"{bake_name}_group", "GeometryNodeTree")
-    mod = obj.modifiers.new(name="GeometryNodes", type="NODES")
-    mod.node_group = node_group
+        # 记录基准拓扑供排布和逐帧校验, 保留几何节点栈用于动画求值
+        init_mesh = _freeze_mesh(context, obj)
+        init_mesh.name = f"{bake_name}_mesh_eval"
+        obj.data = init_mesh
+        bpy.data.meshes.remove(mesh)
+    except BaseException:
+        bpy.data.batch_remove(ids=[x for x in (obj, mesh, node_group, init_mesh) if x is not None])
+        raise
+    return obj
 
+
+def _wire_bake_nodes(node_group, source_obj, collection, transform_space, split_hard_edges):
+    """只装配节点和输入引用, 不改动源物体、集合链接或选区"""
     nodes = node_group.nodes
     links = node_group.links
-    nodes.clear()
 
     node_group.interface.new_socket(
         name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry"
@@ -128,14 +153,8 @@ def create_geo_nodes_bake(
     realize_node = nodes.new("GeometryNodeRealizeInstances")
     realize_node.location = (360, 0)
 
-    if use_collection:
-        if collection_name not in bpy.data.collections:
-            raise ValueError(f"Collection '{collection_name}' not found")
+    if collection is not None:
         source_node = nodes.new("GeometryNodeCollectionInfo")
-        collection = bpy.data.collections[collection_name]
-        # 递归检查场景集合树, 避免把原本位于子层级的集合重复链接到场景根部
-        if collection not in set(scene.collection.children_recursive):
-            scene.collection.children.link(collection)
         source_node.inputs["Collection"].default_value = collection
         source_node.inputs["Separate Children"].default_value = False
         source_node.inputs["Reset Children"].default_value = False
@@ -154,55 +173,50 @@ def create_geo_nodes_bake(
     else:
         links.new(realize_node.outputs["Geometry"], output_node.inputs["Geometry"])
 
-    # 直接通过 depsgraph 一次性拷贝当前基准帧求值网格填充 obj.data, 替代三连算子开销
+
+def _freeze_mesh(context, obj):
+    """一次冻结完整求值栈, 保留 UV、稳定 ID 等数据层, 不应用物体世界变换"""
     depsgraph = context.evaluated_depsgraph_get()
-    eval_obj = obj.evaluated_get(depsgraph)
-    init_mesh = bpy.data.meshes.new_from_object(eval_obj)
-    init_mesh.name = f"{bake_name}_mesh_eval"
-    old_mesh = obj.data
-    obj.data = init_mesh
-    bpy.data.meshes.remove(old_mesh)
-
-    # 移入 OpenVATPreview 集合管理并设为活动选中态
-    vat_coll = bpy.data.collections.get(PREVIEW_COLLECTION)
-    if not vat_coll:
-        vat_coll = bpy.data.collections.new(PREVIEW_COLLECTION)
-        scene.collection.children.link(vat_coll)
-    elif vat_coll not in set(scene.collection.children_recursive):
-        scene.collection.children.link(vat_coll)
-
-    for c in obj.users_collection:
-        c.objects.unlink(obj)
-    vat_coll.objects.link(obj)
-
-    obj.select_set(True)
-    context.view_layer.objects.active = obj
-    if source_obj is not None:
-        source_obj.select_set(False)
-    return obj
+    evaluated = obj.evaluated_get(depsgraph)
+    # 不在当前依赖图中时 evaluated_get 可能原样返回输入, 不能把原始网格误作求值结果
+    if not evaluated.is_evaluated or evaluated.type != "MESH":
+        raise ValueError(f"Cannot evaluate mesh '{obj.name}' in the current view layer")
+    return bpy.data.meshes.new_from_object(
+        evaluated, preserve_all_data_layers=True, depsgraph=depsgraph
+    )
 
 
-def prepare_proxy_object(context, bake_obj, *, proxy_method, custom_proxy_obj=None):
-    """按代理方式冻结静态基准网格或直接复用选中的自定义代理
+def prepare_proxy_object(
+    context, bake_obj, *, proxy_method, custom_proxy_obj=None, frame_start=None
+):
+    """按代理方式冻结独立静态基准网格, 调用者负责清理返回的物体及网格
 
     context 当前 Blender 上下文
     bake_obj 已生成的 _ovbake 临时跟踪物体
     proxy_method 代理模式 ("START_FRAME" / "CURRENT_FRAME" / "SELECTED_OBJECT")
     custom_proxy_obj SELECTED_OBJECT 模式下用户选中的代理物体
-    返回 用作位移计算零点的静态代理物体
+    frame_start 显式烘焙起始帧, 省略时才用场景起始帧
+    返回 用局部顶点位置作为位移零点、物体变换为单位矩阵的静态代理
     """
-    if custom_proxy_obj is not None:
-        return custom_proxy_obj
+    scene = context.scene
+    if proxy_method == "SELECTED_OBJECT" and custom_proxy_obj is None:
+        raise ValueError("SELECTED_OBJECT requires a custom proxy mesh")
+    if custom_proxy_obj is None and proxy_method == "START_FRAME":
+        scene.frame_set(scene.frame_start if frame_start is None else frame_start)
 
-    temp_obj = bake_obj.copy()
-    temp_obj.data = bake_obj.data.copy()
-    # 使用 frame_set 触发依赖图完整求值, 确保起始帧骨骼与形态键已更新到目标姿态
-    if proxy_method == "START_FRAME":
-        context.scene.frame_set(context.scene.frame_start)
-    context.scene.collection.objects.link(temp_obj)
-    for modifier in temp_obj.modifiers[:]:
-        apply_modifier(temp_obj, modifier)
-    return temp_obj
+    # 重新建物体而非复制用户对象, 避免继承父级、动画、约束或重复叠加世界变换
+    mesh = _freeze_mesh(context, custom_proxy_obj if custom_proxy_obj is not None else bake_obj)
+    proxy = None
+    try:
+        if custom_proxy_obj is not None:
+            _Topology(bake_obj.data).check_proxy(mesh, scene.frame_current)
+        mesh.animation_data_clear()
+        proxy = bpy.data.objects.new(f"{bake_obj.name}_proxy", mesh)
+        scene.collection.objects.link(proxy)
+    except BaseException:
+        bpy.data.batch_remove(ids=[mesh] if proxy is None else [proxy, mesh])
+        raise
+    return proxy
 
 
 def read_proxy_positions(context, proxy_obj):
@@ -225,36 +239,138 @@ def read_proxy_positions(context, proxy_obj):
             eval_proxy.to_mesh_clear()
 
 
-def _capture_custom_buffers(context, bake_obj, config, num_verts):
+def _index_layers(mesh):
+    """按实际存储顺序读取面角、面边界与边端点, 不对索引排序或写回用户网格"""
+    layers = {
+        "loops.vertex_index": (mesh.loops, "vertex_index", 1),
+        "loops.edge_index": (mesh.loops, "edge_index", 1),
+        # Blender 的面角连续存储, 各面起点和总面角数共同确定所有面长度
+        "polygons.loop_start": (mesh.polygons, "loop_start", 1),
+        "edges.vertices": (mesh.edges, "vertices", 2),
+    }
+    # Blender 5.x 的内置面角属性与 Loop 索引同序, 直接批读可避开逐角 RNA 取值
+    for key, name in (("loops.vertex_index", ".corner_vert"), ("loops.edge_index", ".corner_edge")):
+        attr = mesh.attributes.get(name)
+        if attr is not None and attr.domain == "CORNER" and attr.data_type == "INT":
+            layers[key] = (attr.data, "value", 1)
+    # 拆边后同一源顶点的 ID 可能重复, 因此 ID 只能补充而不能替代连接关系校验
+    for name in ("id", ".orig_index", "orig_index", "stable_id", "vertex_id"):
+        attr = mesh.attributes.get(name)
+        if attr is not None and attr.domain == "POINT" and attr.data_type == "INT":
+            layers[f"point ID '{name}'"] = (attr.data, "value", 1)
+    return layers
+
+
+class _Topology:
+    """以封装物体的基准求值网格为准, 不跨帧持有 Blender 求值数据引用
+
+    自定义代理必须保留目标原有顶点、面角、面和边的顺序, 不做空间最近邻猜测
+    无唯一稳定 ID 时无法区分仅交换坐标的同构重排与合法形变, 此类输入不受支持
+    """
+
+    def __init__(self, mesh):
+        self.num_verts = len(mesh.vertices)
+        self.indices = {}
+        for name, (items, key, width) in _index_layers(mesh).items():
+            values = np.empty(len(items) * width, dtype=np.int32)
+            if values.size:
+                items.foreach_get(key, values)
+            self.indices[name] = values
+        # 逐层共用同一块读回和比较缓冲, 避免每帧复制整份拓扑或分配等长布尔数组
+        size = max(values.size for values in self.indices.values())
+        self._scratch = np.empty(size, dtype=np.int32)
+        self._changed = np.empty(size, dtype=np.bool_)
+
+    def check_proxy(self, mesh, frame):
+        """代理须与目标逐索引对应, 多个无连接的孤立点必须有可区分的稳定 ID"""
+        actual = len(mesh.vertices)
+        if actual != self.num_verts:
+            raise ValueError(
+                f"Custom proxy vertex count ({actual}) must match target ({self.num_verts}) "
+                f"on frame {frame}"
+            )
+        self.check(mesh, frame, subject="Custom proxy")
+        # 边端点和面角都不会引用孤立点, 仅凭连接关系无法识别它们之间的重排
+        isolated = np.ones(self.num_verts, dtype=np.bool_)
+        isolated[self.indices["edges.vertices"]] = False
+        count = np.count_nonzero(isolated)
+        if count > 1 and not any(
+            np.unique(values[isolated]).size == count
+            for name, values in self.indices.items()
+            if name.startswith("point ID ")
+        ):
+            raise ValueError(
+                f"Cannot verify custom proxy vertex order on frame {frame}: "
+                "isolated vertices require distinct POINT/INT IDs"
+            )
+
+    def check(self, mesh, frame, *, subject="Mesh"):
+        """逐项比较有序索引, 顶点数异常保留管线原有的专用异常契约"""
+        actual = len(mesh.vertices)
+        if actual != self.num_verts:
+            raise TopologyChangedError(frame, actual, self.num_verts)
+
+        error = f"{subject} topology or vertex order changed on frame {frame}"
+        layers = _index_layers(mesh)
+        if layers.keys() != self.indices.keys():
+            raise ValueError(
+                f"{error}: missing or added {', '.join(layers.keys() ^ self.indices.keys())}"
+            )
+        for name, (items, key, width) in layers.items():
+            expected = self.indices[name]
+            size = len(items) * width
+            if size != expected.size:
+                raise ValueError(f"{error}: {name} length {size} != {expected.size}")
+            if not size:
+                continue
+            values = self._scratch[:size]
+            items.foreach_get(key, values)
+            changed = self._changed[:size]
+            np.not_equal(values, expected, out=changed)
+            if changed.any():
+                raise ValueError(f"{error}: {name} differs at index {changed.argmax()}")
+
+
+@contextmanager
+def _frame_mesh(context, bake_obj, topology, frame):
+    """普通与自定义采集共享帧求值、拓扑校验和临时网格释放路径"""
+    context.scene.frame_set(frame)
+    depsgraph = context.evaluated_depsgraph_get()
+    eval_obj = bake_obj.evaluated_get(depsgraph)
+    eval_mesh, needs_clear = get_evaluated_mesh(eval_obj)
+    try:
+        topology.check(eval_mesh, frame)
+        yield eval_mesh
+    finally:
+        if needs_clear:
+            eval_obj.to_mesh_clear()
+
+
+def _capture_custom_buffers(context, bake_obj, config, topology):
     """单遍采集自定义三通道浮点顶点属性缓冲
 
     context 当前 Blender 上下文
     bake_obj _ovbake 目标物体
     config BakeConfig 配置
-    num_verts 预期顶点数
+    topology 基准拓扑与复用的校验缓冲
     返回 CapturedAnimation 实例
     """
-    scene = context.scene
+    num_verts = topology.num_verts
     custom_buf = np.zeros((config.num_frames, num_verts, 3), dtype=np.float32)
+    # foreach_get 要求连续内存, 逐通道复用读回缓冲后再写入交错的 RGB 视图
+    channel = np.empty(num_verts, dtype=np.float32)
     active_channels = [
         (ch, name) for ch, name in enumerate(config.custom_attrs) if name and name.upper() != "NONE"
     ]
     for f_idx, frame in enumerate(range(config.frame_start, config.frame_end + 1)):
-        scene.frame_set(frame)
-        depsgraph = context.evaluated_depsgraph_get()
-        eval_obj = bake_obj.evaluated_get(depsgraph)
-        eval_mesh, needs_clear = get_evaluated_mesh(eval_obj, num_verts)
-        try:
-            actual_verts = len(eval_mesh.vertices)
-            if actual_verts != num_verts:
-                raise TopologyChangedError(frame, actual_verts, num_verts)
+        with _frame_mesh(context, bake_obj, topology, frame) as eval_mesh:
             for ch, name in active_channels:
-                arr = read_point_float_attribute(eval_mesh, name)
-                if arr is not None and arr.shape[0] == num_verts:
-                    custom_buf[f_idx, :, ch] = arr
-        finally:
-            if needs_clear:
-                eval_obj.to_mesh_clear()
+                if read_point_float_attribute(eval_mesh, name, out=channel) is None:
+                    raise ValueError(
+                        f"Missing or invalid attribute '{name}' on frame {frame}: "
+                        f"expected POINT/FLOAT with {num_verts} values"
+                    )
+                custom_buf[f_idx, :, ch] = channel
     return CapturedAnimation(
         mode="CUSTOM",
         vertex_count=num_verts,
@@ -265,41 +381,115 @@ def _capture_custom_buffers(context, bake_obj, config, num_verts):
     )
 
 
-def _compute_frame_tangents(eval_mesh, coords, num_verts):
-    """计算当前求值网格的逐顶点切线向量, 优先使用 UV0 MikkTSpace 切线, 含多边形或无 UV 时回退到边向量
+class _TangentBuffers:
+    """按基准拓扑一次选定代表面角和备选邻点, 仅重读随动画变化的 UV 与向量"""
 
-    eval_mesh 当前帧已求值的 Blender Mesh
-    coords shape=(V, 3) 的当前帧顶点坐标
-    num_verts 顶点数
-    返回 shape=(V, 3) 的 float32 切线数组
-    """
-    num_loops = len(eval_mesh.loops)
-    if len(eval_mesh.uv_layers) > 0 and num_loops > 0:
+    def __init__(self, topology):
+        count = topology.num_verts
+        self.lengths = np.empty(count, dtype=np.float32)
+        self.valid = np.empty(count, dtype=np.bool_)
+        self.edge_valid = np.empty(count, dtype=np.bool_)
+        self.fallback = np.empty((count, 3), dtype=np.float32)
+
+        # 以索引最小的邻点构造确定的有向边, 孤立顶点指向自身并走退化回退
+        edges = topology.indices["edges.vertices"].reshape(-1, 2)
+        self.neighbor = np.full(count, count, dtype=np.intp)
+        np.minimum.at(self.neighbor, edges[:, 0], edges[:, 1])
+        np.minimum.at(self.neighbor, edges[:, 1], edges[:, 0])
+        isolated = np.flatnonzero(self.neighbor == count)
+        self.neighbor[isolated] = isolated
+        self.flip = self.neighbor < np.arange(count)
+
+        loops = topology.indices["loops.vertex_index"]
+        starts = topology.indices["polygons.loop_start"]
+        ends = np.append(starts[1:], len(loops))
+        # Blender 的 calc_tangents 只支持三角形和四边形, 不改拓扑强行三角化
+        self.corners = None
+        if not loops.size or np.any(ends - starts > 4):
+            return
+
+        # 每顶点只能存一条切线, 固定取首个面角而不平均镜像接缝两侧方向
+        first = np.full(count, len(loops), dtype=np.intp)
+        indices = np.arange(len(loops))
+        np.minimum.at(first, loops, indices)
+        self.loose = np.flatnonzero(first == len(loops))
+        first[self.loose] = 0
+        previous, following = indices - 1, indices + 1
+        previous[starts] = ends - 1
+        following[ends - 1] = starts
+        self.corners = (first, previous[first], following[first])
+        self.uv = np.empty((3, count, 2), dtype=np.float32)
+        self.loop_vectors = np.empty((len(loops), 3), dtype=np.float32)
+
+    def read_uv_tangents(self, mesh, out):
+        """读取显式 UV0 的 MikkTSpace 切线, 仅标记非退化且有限的面角为可用"""
+        uv0 = mesh.uv_layers[0]
+        # UV 与切线依次读回, 共用同一面角缓冲
+        loop_uv = self.loop_vectors.ravel()[: 2 * len(mesh.loops)].reshape(-1, 2)
+        uv0.uv.foreach_get("vector", loop_uv.ravel())
+        for indices, target in zip(self.corners, self.uv, strict=True):
+            np.take(loop_uv, indices, axis=0, mode="clip", out=target)
+
+        # 退化 UV 也可能被 Blender 填入单位 X 轴, 因此先检查所选面角两条 UV 边的行列式
+        center, a, b = self.uv
+        a -= center
+        b -= center
+        np.multiply(a[:, 0], b[:, 1], out=self.lengths)
+        np.multiply(a[:, 1], b[:, 0], out=a[:, 1])
+        self.lengths -= a[:, 1]
+        np.abs(self.lengths, out=self.lengths)
+        np.greater(self.lengths, 1e-12, out=self.valid)
+        np.isfinite(self.lengths, out=self.valid, where=self.valid)
+        self.valid[self.loose] = False
+        if not self.valid.any():
+            return
+
         try:
-            eval_mesh.calc_tangents()
-            loop_verts = np.empty(num_loops, dtype=np.int32)
-            loop_tangents = np.empty(num_loops * 3, dtype=np.float32)
-            eval_mesh.loops.foreach_get("vertex_index", loop_verts)
-            eval_mesh.loops.foreach_get("tangent", loop_tangents)
-            eval_mesh.free_tangents()
-            vert_tangents = np.zeros((num_verts, 3), dtype=np.float32)
-            np.add.at(vert_tangents, loop_verts, loop_tangents.reshape((num_loops, 3)))
-            return vert_tangents
+            mesh.calc_tangents(uvmap=uv0.name)
+            mesh.loops.foreach_get("tangent", self.loop_vectors.ravel())
         except RuntimeError:
-            # 网格包含 5 边以上 N-gon 时 calc_tangents 会抛错, 自动回退到首条关联边向量
-            pass
+            self.valid.fill(False)
+            return
+        finally:
+            mesh.free_tangents()
+        np.take(self.loop_vectors, self.corners[0], axis=0, mode="clip", out=out)
+        np.einsum("ij,ij->i", out, out, out=self.lengths)
+        np.greater(self.lengths, 1e-16, out=self.valid, where=self.valid)
+        np.isfinite(self.lengths, out=self.valid, where=self.valid)
 
-    num_edges = len(eval_mesh.edges)
-    vert_tangents = np.zeros((num_verts, 3), dtype=np.float32)
-    if num_edges > 0:
-        edge_verts = np.empty(num_edges * 2, dtype=np.int32)
-        eval_mesh.edges.foreach_get("vertices", edge_verts)
-        ev = edge_verts.reshape((num_edges, 2))
-        edge_dirs = coords[ev[:, 1]] - coords[ev[:, 0]]
-        # 每个顶点取最后一条关联边方向 (纯拓扑确定, 随刚体碎片逐帧同步旋转)
-        vert_tangents[ev[:, 0]] = edge_dirs
-        vert_tangents[ev[:, 1]] = edge_dirs
-    return vert_tangents
+    def edge_tangents(self, coords, out):
+        """首选随碎片旋转的稳定边, 零长边或孤立点用固定轴交给编码层正交化"""
+        np.take(coords, self.neighbor, axis=0, mode="clip", out=out)
+        out -= coords
+        np.negative(out, out=out, where=self.flip[:, None])
+        np.einsum("ij,ij->i", out, out, out=self.lengths)
+        np.greater(self.lengths, 1e-16, out=self.edge_valid)
+        np.isfinite(self.lengths, out=self.edge_valid, where=self.edge_valid)
+        np.sqrt(self.lengths, out=self.lengths)
+        np.divide(out, self.lengths[:, None], out=out, where=self.edge_valid[:, None])
+        np.logical_not(self.edge_valid, out=self.edge_valid)
+        np.copyto(out, (1.0, 0.0, 0.0), where=self.edge_valid[:, None])
+
+
+def _compute_frame_tangents(eval_mesh, coords, num_verts, *, buffers=None, out=None):
+    """生成逐顶点局部切线, 无 UV、含五边及以上面或面角退化时回退到拓扑边
+
+    单顶点结果无法表达多套切线和镜像手性, 需保留接缝两侧切线时应预先沿接缝拆点
+    """
+    if buffers is None:
+        buffers = _TangentBuffers(_Topology(eval_mesh))
+    if out is None:
+        out = np.empty((num_verts, 3), dtype=np.float32)
+    if buffers.corners is None or not eval_mesh.uv_layers:
+        buffers.edge_tangents(coords, out)
+        return out
+
+    buffers.read_uv_tangents(eval_mesh, out)
+    if not buffers.valid.all():
+        buffers.edge_tangents(coords, buffers.fallback)
+        np.logical_not(buffers.valid, out=buffers.valid)
+        np.copyto(out, buffers.fallback, where=buffers.valid[:, None])
+    return out
 
 
 def capture_animation(context, bake_obj, proxy_obj, config, *, pos_proxy=None):
@@ -312,39 +502,42 @@ def capture_animation(context, bake_obj, proxy_obj, config, *, pos_proxy=None):
     pos_proxy 可选的预读基准顶点坐标数组, 传入时免去重复求值 proxy_obj
     返回 引擎无关的 CapturedAnimation 中间表示
     """
-    scene = context.scene
+    topology = _Topology(bake_obj.data)
     num_frames = config.num_frames
-    num_verts = len(bake_obj.data.vertices)
+    num_verts = topology.num_verts
 
     if config.encode_type == "CUSTOM":
-        return _capture_custom_buffers(context, bake_obj, config, num_verts)
+        return _capture_custom_buffers(context, bake_obj, config, topology)
 
     need_normals = config.normal_mode != "NONE"
     need_tangents = config.protocol == "ue_vat3_sbd" and config.normal_mode == "QUATERNION"
     if pos_proxy is None:
         pos_proxy = read_proxy_positions(context, proxy_obj)
+    if pos_proxy.shape != (num_verts, 3):
+        raise ValueError(
+            f"Expected proxy positions of shape ({num_verts}, 3), got {pos_proxy.shape}"
+        )
     delta_buf = np.empty((num_frames, num_verts, 3), dtype=np.float32)
     nrm_buf = np.empty((num_frames, num_verts, 3), dtype=np.float32) if need_normals else None
-    tan_buf = np.empty((num_frames, num_verts, 3), dtype=np.float32) if need_tangents else None
+    tan_buf = tangent_buffers = None
+    if need_tangents:
+        tan_buf = np.empty_like(delta_buf)
+        tangent_buffers = _TangentBuffers(topology)
 
     for f_idx, frame in enumerate(range(config.frame_start, config.frame_end + 1)):
-        scene.frame_set(frame)
-        depsgraph = context.evaluated_depsgraph_get()
-        eval_obj = bake_obj.evaluated_get(depsgraph)
-        eval_mesh, needs_clear = get_evaluated_mesh(eval_obj, num_verts)
-        try:
-            actual_verts = len(eval_mesh.vertices)
-            if actual_verts != num_verts:
-                raise TopologyChangedError(frame, actual_verts, num_verts)
+        with _frame_mesh(context, bake_obj, topology, frame) as eval_mesh:
             eval_mesh.vertices.foreach_get("co", delta_buf[f_idx].ravel())
             if need_tangents:
-                tan_buf[f_idx] = _compute_frame_tangents(eval_mesh, delta_buf[f_idx], num_verts)
+                _compute_frame_tangents(
+                    eval_mesh,
+                    delta_buf[f_idx],
+                    num_verts,
+                    buffers=tangent_buffers,
+                    out=tan_buf[f_idx],
+                )
             delta_buf[f_idx] -= pos_proxy
             if need_normals:
                 eval_mesh.vertices.foreach_get("normal", nrm_buf[f_idx].ravel())
-        finally:
-            if needs_clear:
-                eval_obj.to_mesh_clear()
 
     return CapturedAnimation(
         mode="DEFAULT",

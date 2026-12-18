@@ -6,7 +6,7 @@
 
 import bpy
 
-from ..blender.helpers import get_virtual_ripped_vertex_count
+from ..blender import helpers
 from . import validation
 from .translate import CONTEXT, SIDEBAR_CATEGORY, tr
 
@@ -57,12 +57,9 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
         grid.prop(scene, "frame_start", text="Start", text_ctxt=CONTEXT)
         grid.separator()
         grid.prop(scene, "frame_end", text="End", text_ctxt=CONTEXT)
-        if scene.frame_end < scene.frame_start:
-            layout.label(
-                text="End frame must not be before start frame",
-                text_ctxt=CONTEXT,
-                icon="ERROR",
-            )
+        issue = validation.validate_frame_range(scene)
+        if issue is not None:
+            layout.label(text=validation.format_issue(issue), translate=False, icon="ERROR")
 
         layout.separator()
         if not ue_mode:
@@ -81,7 +78,10 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
 
             row = layout.row(align=True)
             row.label(text="Transform", text_ctxt=CONTEXT)
-            row.prop(settings, "vat_transform", expand=True)
+            if settings.encode_target == "COLLECTION_COMBINE":
+                row.label(text="World", text_ctxt=CONTEXT)
+            else:
+                row.prop(settings, "vat_transform", expand=True)
 
             layout.separator()
             row = layout.row()
@@ -98,6 +98,12 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
                 row.prop(settings, "vat_normal_encoding", text="")
         else:
             box = layout.box()
+            # 允许从标准模式切换后直接修正不兼容的代理选择
+            if settings.proxy_method == "SELECTED_OBJECT":
+                box.prop(settings, "proxy_method")
+            box.label(
+                text="No displacement preview for custom attributes", text_ctxt=CONTEXT, icon="INFO"
+            )
             box.operator(
                 "object.scan_attributes",
                 text="Scan For Attributes",
@@ -113,8 +119,8 @@ class OBJECT_PT_VAT_OPTIONS(bpy.types.Panel):
         row.label(text="Mesh Settings", text_ctxt=CONTEXT, icon="SETTINGS")
         row = layout.row()
         row.prop(settings, "clean_mesh", text="Strip Vertex Data", text_ctxt=CONTEXT)
-        row = layout.row()
-        row.prop(settings, "rip_edges")
+        if validation.effective_normal_mode(settings) != "NONE":
+            layout.prop(settings, "rip_edges")
 
 
 class VAT_UL_AnimList(bpy.types.UIList):
@@ -152,19 +158,9 @@ class VAT_PT_AnimDataPanel(bpy.types.Panel):
         col.operator("vat.add_anim_entry", icon="ADD", text="")
         col.operator("vat.remove_anim_entry", icon="REMOVE", text="")
 
-        # 检测重名动画片段并提前告警, 防止写入 JSON 字典时静默互相覆盖
-        seen_names = set()
-        dup_names = []
-        for clip in scene.vat_anim_data:
-            if clip.name in seen_names and clip.name not in dup_names:
-                dup_names.append(clip.name)
-            seen_names.add(clip.name)
-        for dup in dup_names:
-            layout.label(
-                text=tr("Duplicate animation clip name: {name}", name=dup),
-                translate=False,
-                icon="ERROR",
-            )
+        issue = validation.validate_animation_clips(scene)
+        if issue is not None:
+            layout.label(text=validation.format_issue(issue), translate=False, icon="ERROR")
 
         if scene.vat_anim_data and 0 <= scene.vat_anim_index < len(scene.vat_anim_data):
             entry = scene.vat_anim_data[scene.vat_anim_index]
@@ -172,14 +168,19 @@ class VAT_PT_AnimDataPanel(bpy.types.Panel):
             layout.prop(entry, "name")
             layout.prop(entry, "start_frame")
             layout.prop(entry, "end_frame")
-            if entry.end_frame < entry.start_frame:
-                layout.label(
-                    text="Animation end frame must not be before start frame",
-                    text_ctxt=CONTEXT,
-                    icon="ERROR",
-                )
             layout.prop(entry, "framerate")
             layout.prop(entry, "looping")
+
+
+def _evaluated_counts(obj, depsgraph):
+    """从同一次求值读取顶点与面角数, 只释放回退路径创建的临时网格"""
+    eval_obj = obj.evaluated_get(depsgraph)
+    mesh, needs_clear = helpers.get_evaluated_mesh(eval_obj)
+    try:
+        return len(mesh.vertices), len(mesh.loops)
+    finally:
+        if needs_clear:
+            eval_obj.to_mesh_clear()
 
 
 def _collect_encoding_stats(context, settings):
@@ -189,43 +190,55 @@ def _collect_encoding_stats(context, settings):
     settings 场景的 VATSettings 配置对象
     返回 (目标名称, 当前顶点数, 最大拆边顶点数), 无有效网格目标时返回 None
     """
-    need_ripped = validation.effective_normal_mode(settings) != "NONE" and settings.rip_edges
-
+    need_ripped = validation.effective_rip_edges(settings)
     if settings.encode_target == "ACTIVE_OBJECT":
-        obj = validation.get_active_object(context)
-        if obj is None or obj.type != "MESH" or len(obj.data.polygons) == 0:
+        target = validation.get_active_object(context)
+        if target is None or target.type != "MESH":
             return None
-        v_count = len(obj.data.vertices)
-        max_verts = get_virtual_ripped_vertex_count(obj) if need_ripped else v_count
-        return obj.name, v_count, max_verts
+        objects = (target,)
+    else:
+        target = settings.vat_collection
+        if target is None:
+            return None
+        objects = target.all_objects
 
-    coll = settings.vat_collection
-    if coll is None:
-        return None
+    # 只有展开预估面板且存在启用的修改器时才获取依赖图, 集合内物体共用一次求值
+    depsgraph = None
     num_vertices = 0
     max_verts = 0
-    for child_obj in coll.all_objects:
-        if child_obj.type == "MESH":
-            v_count = len(child_obj.data.vertices)
-            num_vertices += v_count
-            max_verts += get_virtual_ripped_vertex_count(child_obj) if need_ripped else v_count
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        if any(mod.show_viewport for mod in obj.modifiers):
+            if depsgraph is None:
+                depsgraph = context.evaluated_depsgraph_get()
+            vertices, loops = _evaluated_counts(obj, depsgraph)
+        else:
+            vertices, loops = len(obj.data.vertices), len(obj.data.loops)
+        if settings.encode_target == "ACTIVE_OBJECT" and not loops:
+            return None
+        num_vertices += vertices
+        max_verts += max(vertices, loops) if need_ripped else vertices
     if num_vertices == 0:
         return None
-    return coll.name, num_vertices, max_verts
+    return target.name, num_vertices, max_verts
 
 
 def _draw_encoding_details(layout, context, settings):
     """绘制编码分辨率与顶点预估详情, 与编码协议共用布局规划函数"""
     scene = context.scene
+    if validation.validate_frame_range(scene) is not None:
+        return
     stats = _collect_encoding_stats(context, settings)
-    if stats is None or scene.frame_end < scene.frame_start:
+    if stats is None:
         return
 
     target_name, num_vertices, max_verts = stats
     num_frames = scene.frame_end - scene.frame_start + 1
 
+    # 未拆边或顶点数相同时只规划一次, 尤其避免重复搜索 AUTO 候选
+    use_range = max_verts > num_vertices
     uv_min = validation.plan_settings_layout(settings, num_vertices, num_frames)
-    uv_max = validation.plan_settings_layout(settings, max_verts, num_frames)
 
     info_box = layout.box()
     target_icon = (
@@ -242,7 +255,6 @@ def _draw_encoding_details(layout, context, settings):
         icon="ANIM",
     )
 
-    use_range = validation.effective_normal_mode(settings) != "NONE" and settings.rip_edges
     if use_range:
         info_box.label(
             text="Estimated Min-Max (Edge-split Potential)",
@@ -258,36 +270,36 @@ def _draw_encoding_details(layout, context, settings):
             translate=False,
             icon="VERTEXSEL",
         )
-        if uv_min is not None and uv_max is not None:
-            res_text = tr(
-                "Resolution: {width} x {height} - {max_width} x {max_height}",
-                width=uv_min.width,
-                height=uv_min.height,
-                max_width=uv_max.width,
-                max_height=uv_max.height,
-            )
-        else:
-            res_text = None
     else:
         info_box.label(
             text=tr("Vertices: {count}", count=num_vertices),
             translate=False,
             icon="VERTEXSEL",
         )
-        res_text = (
-            tr("Resolution: {width} x {height}", width=uv_min.width, height=uv_min.height)
-            if uv_min is not None
-            else None
-        )
 
-    if res_text is None:
+    if uv_min is None:
         info_box.label(
-            text="Resolution exceeds 8192x8192 multi-row limit; "
-            "enable Single Row or reduce frames/vertices",
+            text="No valid VAT layout: check the 8192 pixel and 1980 UE row limits",
             text_ctxt=CONTEXT,
             icon="ERROR",
         )
     else:
+        res_text = tr("Resolution: {width} x {height}", width=uv_min.width, height=uv_min.height)
+        if use_range:
+            uv_max = validation.plan_settings_layout(settings, max_verts, num_frames)
+            if uv_max is None:
+                # 拆边上限超标不等于实际烘焙一定超标, 仍显示拆边前的有效分辨率
+                info_box.label(
+                    text="Edge splitting may exceed layout limits", text_ctxt=CONTEXT, icon="INFO"
+                )
+            else:
+                res_text = tr(
+                    "Resolution: {width} x {height} - {max_width} x {max_height}",
+                    width=uv_min.width,
+                    height=uv_min.height,
+                    max_width=uv_max.width,
+                    max_height=uv_max.height,
+                )
         info_box.label(
             text=res_text,
             translate=False,
@@ -300,6 +312,8 @@ def _draw_encoding_details(layout, context, settings):
             text_ctxt=CONTEXT,
             icon="SEQ_LUMA_WAVEFORM",
         )
+    elif target_width == "AUTO":
+        info_box.label(text="Auto (Fewest Pixels)", text_ctxt=CONTEXT, icon="SEQ_LUMA_WAVEFORM")
     elif target_width is not None:
         info_box.label(
             text=tr("CustomSize Fixed Width ({width} px)", width=target_width),
@@ -367,7 +381,7 @@ class OBJECT_PT_VAT_OUTPUT(bpy.types.Panel):
         else:
             row = layout.row()
             row.prop(settings, "use_single_row")
-            if settings.image_format == "EXR32":
+            if validation.supports_no_remap(settings):
                 row = layout.row()
                 row.prop(
                     settings,

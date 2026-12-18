@@ -13,7 +13,7 @@ import bpy
 from .. import pipeline
 from ..blender import helpers
 from ..blender.capture import CaptureTarget
-from ..core.contracts import AnimClip, BakeConfig, sanitize_output_name
+from ..core.contracts import AnimClip, BakeConfig, sanitize_output_name, validate_bake_config
 from . import props, validation
 from .translate import CONTEXT, tr, tr_report
 
@@ -29,6 +29,11 @@ def _open_folder(path):
         subprocess.Popen(["open", str(path)])
     else:
         subprocess.Popen(["xdg-open", str(path)])
+
+
+def _scene_fps(scene):
+    """场景与新增片段共用实际播放帧率, 避免把 30 / 1.001 截断成整数"""
+    return scene.render.fps / scene.render.fps_base
 
 
 def _build_bake_config(scene, output_dir, output_name):
@@ -51,28 +56,32 @@ def _build_bake_config(scene, output_dir, output_name):
         for anim in scene.vat_anim_data
     )
     use_single_row, target_width = validation.effective_layout_args(settings)
+    # Blender 的 FBX 导出器在无单位制时忽略 scale_length, 位移与静态网格须使用相同的场景倍率
+    units = scene.unit_settings
+    scene_scale = 1.0 if units.system == "NONE" else units.scale_length
     return BakeConfig(
         output_dir=output_dir,
         output_name=sanitize_output_name(output_name),
         frame_start=scene.frame_start,
         frame_end=scene.frame_end,
-        fps=max(1, int(scene.render.fps)),
+        fps=_scene_fps(scene),
         protocol=settings.vat_protocol,
         encode_type=validation.effective_encode_type(settings),
         normal_mode=validation.effective_normal_mode(settings),
         image_format=settings.image_format,
-        no_remap=settings.no_remap,
+        no_remap=validation.supports_no_remap(settings) and settings.no_remap,
         use_single_row=use_single_row,
         mesh_format=settings.mesh_format,
         export_mesh=settings.export_mesh,
         clean_mesh=settings.clean_mesh,
-        unit_scale=settings.ue_unit_scale,
-        fbx_unit_scale=100.0 * float(scene.unit_settings.scale_length),
+        unit_scale=settings.ue_unit_scale * scene_scale,
+        fbx_unit_scale=100.0 * scene_scale,
         embed_bounds_geo=settings.ue_embed_bounds_geo,
         target_width=target_width,
         interframe_interpolation=settings.ue_interframe_interpolation,
-        custom_attrs=(settings.custom_attr_1, settings.custom_attr_2, settings.custom_attr_3),
+        custom_attrs=validation.effective_custom_attrs(settings),
         animations=clips,
+        proxy_method=settings.proxy_method,
     )
 
 
@@ -130,16 +139,14 @@ class OBJECT_OT_CalculateVATResolution(bpy.types.Operator):
             return False
         return True
 
-    def _validate_custom_attributes_runtime(self, context, settings):
-        """在求值网格上核对所选自定义浮点属性是否真实存在"""
+    def _validate_custom_attributes_runtime(self, context, attr_names):
+        """仅在执行时检查修改器求值后的属性域与类型, 避免轮询时复制网格"""
         custom_obj = validation.get_active_object(context)
-        attr_names = [settings.custom_attr_1, settings.custom_attr_2, settings.custom_attr_3]
         depsgraph = context.evaluated_depsgraph_get()
         eval_obj = custom_obj.evaluated_get(depsgraph)
         eval_mesh, needs_clear = helpers.get_evaluated_mesh(eval_obj)
         try:
-            mesh_attrs = {attr.name for attr in eval_mesh.attributes}
-            return [name for name in attr_names if name != "NONE" and name not in mesh_attrs]
+            return validation.validate_mesh_attributes(eval_mesh, attr_names)
         finally:
             if needs_clear:
                 eval_obj.to_mesh_clear()
@@ -158,43 +165,38 @@ class OBJECT_OT_CalculateVATResolution(bpy.types.Operator):
             self.report({"ERROR"}, tr_report(error))
             return {"CANCELLED"}
 
-        enc_type = validation.effective_encode_type(settings)
-        if enc_type == "CUSTOM":
-            missing = self._validate_custom_attributes_runtime(context, settings)
-            if missing:
-                self.report(
-                    {"ERROR"},
-                    tr_report(
-                        "Missing attributes: {names}. Please rescan.",
-                        names=", ".join(missing),
-                    ),
-                )
-                return {"CANCELLED"}
-
-        collection_mode = enc_type != "CUSTOM" and settings.encode_target == "COLLECTION_COMBINE"
+        collection_mode = settings.encode_target == "COLLECTION_COMBINE"
         source_obj = None if collection_mode else validation.get_active_object(context)
         collection_name = settings.vat_collection.name if collection_mode else ""
         output_name = collection_name if collection_mode else source_obj.name
 
         custom_proxy_obj = None
-        if enc_type == "DEFAULT" and settings.proxy_method == "SELECTED_OBJECT":
+        if settings.proxy_method == "SELECTED_OBJECT":
             custom_proxy_obj = next(
                 (item for item in context.selected_objects if item != source_obj),
                 None,
             )
 
-        config = _build_bake_config(scene, export_directory, output_name)
         target = CaptureTarget(
             source_obj=source_obj,
             use_collection=collection_mode,
             collection_name=collection_name,
-            transform_space=settings.vat_transform,
+            # Collection Info 固定使用世界空间, 不读取单物体模式遗留的选择
+            transform_space="RELATIVE" if collection_mode else settings.vat_transform,
             proxy_method=settings.proxy_method,
             custom_proxy_obj=custom_proxy_obj,
-            rip_edges=settings.rip_edges,
+            rip_edges=validation.effective_rip_edges(settings),
             perform_cleanup=settings.vat_cleanup_enabled,
         )
         try:
+            # 轮询只给出轻量提示, 真正采集前按无头管线的同一份契约校验完整配置
+            config = _build_bake_config(scene, export_directory, output_name)
+            validate_bake_config(config)
+            if config.encode_type == "CUSTOM":
+                issue = self._validate_custom_attributes_runtime(context, config.custom_attrs)
+                if issue is not None:
+                    self.report({"ERROR"}, validation.format_issue(issue, for_report=True))
+                    return {"CANCELLED"}
             output_dir = pipeline.run_bake(context, config, target)
         except pipeline.PipelineValidationError as exc:
             self.report({"ERROR"}, validation.format_issue(exc.issue, for_report=True))
@@ -237,7 +239,12 @@ class OBJECT_OT_ScanFloatPointAttributes(bpy.types.Operator):
             self.report({"ERROR"}, validation.format_issue(issue, for_report=True))
             return {"CANCELLED"}
 
-        items = helpers.get_evaluated_point_float_attributes(context)
+        # 排除占位名和清单保留字段, 避免自动填入无法编码的属性
+        items = [
+            item
+            for item in helpers.get_evaluated_point_float_attributes(context)
+            if validation.is_custom_attr_name(item[0])
+        ]
         settings = context.scene.vat_settings
         settings.custom_attr_1 = "NONE"
         settings.custom_attr_2 = "NONE"
@@ -245,20 +252,14 @@ class OBJECT_OT_ScanFloatPointAttributes(bpy.types.Operator):
 
         props.set_custom_attr_items(items)
 
-        valid_names = [item[0] for item in items if item[0] != "NONE"]
-        if len(valid_names) > 0:
-            settings.custom_attr_1 = valid_names[0]
-        if len(valid_names) > 1:
-            settings.custom_attr_2 = valid_names[1]
-        if len(valid_names) > 2:
-            settings.custom_attr_3 = valid_names[2]
-
-        if not valid_names:
+        for channel, item in enumerate(items[:3], start=1):
+            setattr(settings, f"custom_attr_{channel}", item[0])
+        if not items:
             self.report({"WARNING"}, tr_report("No float point attributes found on active mesh"))
         else:
             self.report(
                 {"INFO"},
-                tr_report("Found {count} float point attribute(s)", count=len(valid_names)),
+                tr_report("Found {count} float point attribute(s)", count=len(items)),
             )
         return {"FINISHED"}
 
@@ -274,11 +275,16 @@ class VAT_OT_AddAnimEntry(bpy.types.Operator):
     def execute(self, context):
         """按当前场景起止帧与帧率初始化新动画条目并设为列表选中项"""
         scene = context.scene
+        # 删除中间条目后列表长度不再对应最大编号, 不要自动生成重名片段
+        names = {clip.name.strip() for clip in scene.vat_anim_data}
+        index = len(names) + 1
+        while f"Anim{index}" in names:
+            index += 1
         entry = scene.vat_anim_data.add()
-        entry.name = f"Anim{len(scene.vat_anim_data)}"
+        entry.name = f"Anim{index}"
         entry.start_frame = scene.frame_start
         entry.end_frame = max(scene.frame_start, scene.frame_end)
-        entry.framerate = max(1, int(scene.render.fps))
+        entry.framerate = _scene_fps(scene)
         entry.looping = True
         scene.vat_anim_index = len(scene.vat_anim_data) - 1
         return {"FINISHED"}

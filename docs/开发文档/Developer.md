@@ -18,7 +18,7 @@
 
 ## 环境准备
 
-开发环境以 Python 3.13 + `uv` 为基准，在仓库根目录同步开发依赖：
+开发环境以 Python 3.13 + `uv` 为基准。目标为 Blender 5.2+；扩展清单的最低安装版本不等于实测兼容范围。仓库根目录同步开发依赖：
 
 ```powershell
 uv sync --python 3.13
@@ -55,22 +55,38 @@ uv run python scripts/run_tests.py $blender
 | `tests/unit/test_ue_vat3.py` | `pytest`，脱离 Blender | Blender ↔ UE 坐标往返、20,000 球面法线 + 6 极点 `float16` 零 NaN 压测、10 组单行/多行/百位 HDR/LDR Bounds 往返、1,980 行上限拦截、TBN 四元数正交与帧间半球对齐、单行/多行 POT 全顶点全帧 UE4 着色器仿真 |
 | `tests/unit/test_ue_importer.py` | `pytest`，脱离 Blender | `scripts/ue_import_vat.py` 零 `source/` 与 `bpy` 解耦 AST 守卫、Bounds 解码一致性、`*.vat.json` 校验与路径穿越/非法 `/Game/` 目标目录拦截 |
 | `tests/blender/verify_ui_poll.py` | 后台 Blender（`--factory-startup`） | `zh_HANS` 实时译文、全部算子 `poll()` 置灰状态机、未保存 `//` 拦截、自定义代理不匹配报错与异常回滚清理 |
-| `tests/blender/verify_bake.py` | 后台 Blender（`--factory-startup`） | OpenVAT 协议标准 `PACKED`、独立法线 `SEPARATE` + 动画片段、集合合并 `COLLECTION_COMBINE`、自定义浮点属性 `CUSTOM` 的端到端烘焙与贴图/JSON 校验 |
+| `tests/blender/verify_bake.py` | 后台 Blender（`--factory-startup`） | OpenVAT 单物体与集合烘焙、动画片段、CUSTOM、贴图和 JSON；校验预览接口兼容、整帧与循环子帧的全顶点坐标、同名隔离、失败回滚及保存重开 |
 | `tests/blender/verify_robustness.py` | 后台 Blender（`--factory-startup`） | 末帧起烘 `START_FRAME` 基准精度与帧号恢复、`rip_edges=True` 硬边拆点、用户孤立资产保护、非法文件名防穿越、动态拓扑报错回滚、嵌套子集合保持、带修改器自定义代理与单帧零位移边界 |
 | `tests/blender/verify_ue_vat3.py` | 后台 Blender（`--factory-startup`） | UE VAT 3.0 `COMPRESSED_ALPHA` / `QUATERNION` / LDR `PNG16`、RGBA 落盘、隐藏 Bounds 三角形、0/1/2-UV 源网格固定写入 `UV1`、UI 算子多行 POT 回读磁盘 EXR 的 UE4 着色器全路径还原、以及开箱默认参数与 `M_SBD_VAT` 一致性 |
 
+## 运行契约与回归范围
+
+- `BakeConfig(protocol="ue_vat3_sbd", ...)` 省略布局与法线选项时使用 1024 定宽和四元数。显式 `use_single_row=False, target_width=None` 选择 POT，`target_width="AUTO"` 比较各候选像素面积。`pipeline.run_bake` 按场景推导默认单位，直接调用纯编码器时每个 Blender 单位默认按 100 cm 换算。
+- `validate_bake_config()` 用于 UI、管线和直接编码。`memory_limit_mb` 默认 4096 MiB，用于在采集前拦截过大的任务。估值包含主要采集、编码与图像缓冲，不是对整个 Blender 进程内存的承诺。
+- `encode()` 默认保留原始输入。仅当采集结果只使用一次时才传 `in_place=True`；管线在编码完成后释放采集结果。被消耗的 `CapturedAnimation` 不能再次编码。
+- 失败回归需覆盖同名用户对象及引用、原包逐字节恢复、模型导出取消、子帧与选区、重复注册、NLA 重名与锁定。精度回归包含真实 PNG/EXR 文件、GLB 静态姿态、等点数拓扑变化、整列/整行寻址与分块四元数连续性。
+- `tests/unit/test_ue_importer.py` 的 UE API 替身用于验证失败分支，不能代替编辑器。发布前在隔离目录验证首次导入、显式重导、双图切单图、不建材质、保存失败、重启重读和实际播放。UE5 需要另测 Interchange、材质接口和平台纹理格式。
+
+### OpenVAT 预览解码器
+
+`pipeline._stage_and_publish()` 只在 `EncodedVAT.enable_blender_preview` 为真时调用 `blender/helpers.py` 的 `ensure_preview_decoder()`。它在当前工程中创建或复用本地几何节点组，不加载外部节点库，也不注册逐帧 Python 回调。`mesh_io._attach_decoder()` 在静态模型导出后按实际接口绑定 `VAT_UV`、位移图、帧区间、图高和各轴范围。不同修改器共享节点组，输入彼此独立。
+
+缓存匹配检查插件版本标记、节点和连线数量、接口及默认 UV 属性名，不逐条比较节点内部参数。修改图的计算语义时应递增 `_DECODER_VERSION`。同名旧组或不兼容的组保留原样，新组由 Blender 自动加后缀。发布失败只回收本次创建且已无用户的组。不要在模块全局缓存 Blender 数据块，切换工程后原引用会失效。
+
 ## 性能基准测速（Benchmark）
 
-在后台 Blender 中先自动执行冷启动预热，再按预设矩阵（`small` / `medium` / `large` / `xlarge` / `custom` / `collection`）跑完真实烘焙并做产物尺寸与 JSON 完整性校验，拆分统计各阶段耗时、`other_s` 差值、Python 堆内存峰值 `py_peak_mb` 与单次 UI 重绘耗时 `ui_est_ms`：
+预热后可分别测试六档 OpenVAT 和两档 UE。阶段计时扣除嵌套子项；`other_s` 为未单列耗时。`ui_est_ms` 测量统计和布局估算，不含 GPU 绘制。记录比较时请注明协议、顶点数、帧数、贴图尺寸与是否包含建模和文件 I/O。
 
 ```powershell
-& $blender -b --factory-startup --python-exit-code 1 --python scripts\bench_pipeline.py -- --repeats 1 small medium large xlarge custom collection
+& $blender -b --factory-startup --python-exit-code 1 --python scripts\bench_pipeline.py -- --repeats 1 small medium large xlarge custom collection ue_quat ue_compressed
 ```
 
 - 传 `--repeats 3` 可多次重复取中位数并输出最小/最大极差；
 - 传 `--trace-memory` 可额外在独立趟中用 `tracemalloc` 采样 Python 堆内存峰值 `py_peak_mb`（与计时隔离，不污染耗时）；
 - 传 `--json Temp\bench_baseline.json` 可导出结构化 JSON 便于优化前后对比；
-- 所有临时输出统一落盘在 `Temp/` 并在结束后自动清理。
+- 选中 OpenVAT 标准模式时，控制台 `[DECODER]` 单列首次获取 `first_ms` 和缓存命中 `cached_us`（5 轮，每轮 100 次，取轮均值的中位数）。`created=True` 才代表首次构建；
+- `decoder_s` 是当次烘焙获取节点组的秒数，计入总耗时。`preview_scene_ms` 是烘焙后整个场景切换整数帧并访问求值网格的每帧平均毫秒数，包含源对象求值，不含视口绘制，不计入烘焙总耗时；
+- 测速的临时烘焙目录在结束后自动清理，显式指定的 JSON 文件会保留。
 
 ## 打包与安装
 
@@ -92,6 +108,6 @@ uv run python scripts/run_tests.py $blender
 
 1. 使用 `blender -c extension build --source-dir=./source` 构建扩展包到临时目录；
 2. 使用 `blender -c extension install-file -r user_default -e` 安装并启用扩展；
-3. 在后台运行 `scripts/install_verify.py`，逐字节核对安装文件与包内内容一致、无残留旧文件（`__pycache__` 除外），并确认扩展已启用且成功注册。
+3. 在后台运行 `scripts/install_verify.py`，逐字节核对安装文件与包内内容一致、无残留旧文件（`__pycache__` 除外），并确认扩展启用及场景属性、算子的实际归属。
 
 由于 `extension install-file` 出错时退出码仍可能为 0，安装是否成功以输出 `INSTALL SUCCEEDED` 且退出码为 0 为准。如需在不影响本机 Blender 配置的前提下做验证，可将 `BLENDER_USER_CONFIG`、`BLENDER_USER_EXTENSIONS`、`BLENDER_USER_SCRIPTS` 与 `BLENDER_USER_DATAFILES` 指向 `Temp/output_tmp` 下的临时目录，并在验证完成后及时清理。

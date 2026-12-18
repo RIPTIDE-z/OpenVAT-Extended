@@ -70,12 +70,13 @@ class VATAnimEntry(bpy.types.PropertyGroup):
         default=30,
         translation_context=CONTEXT,
     )
-    # 片段导出元数据的播放帧率, 最小为 1 FPS
-    framerate: bpy.props.IntProperty(
+    # 保留场景帧率基数带来的小数, 兼容 23.976 等非整数帧率
+    framerate: bpy.props.FloatProperty(
         name="Framerate",
         description="Playback framerate metadata for this animation clip",
-        default=30,
-        min=1,
+        default=30.0,
+        min=0.000001,
+        precision=6,
         translation_context=CONTEXT,
     )
     # 标记片段在目标引擎中是否循环播放
@@ -98,7 +99,7 @@ class VATSettings(bpy.types.PropertyGroup):
             (
                 "openvat",
                 "OpenVAT (Standard)",
-                "Universal OpenVAT format with Blender preview decoder and remap_info.json",
+                "OpenVAT with remap_info.json and Blender preview for standard displacement only",
             ),
             (
                 "ue_vat3_sbd",
@@ -131,10 +132,13 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # UE 单位缩放系数 (默认 Blender 米制转 UE 厘米 100.0)
+    # 只控制位移的厘米换算, 场景单位倍率在构造烘焙配置时统一计入
     ue_unit_scale: bpy.props.FloatProperty(
-        name="UE Unit Scale",
-        description="Scale multiplier from Blender meters to Unreal Engine centimeters (default 100.0)",
+        name="UE Centimeters per Meter",
+        description=(
+            "UE displacement in centimeters per meter (default 100). Scene Unit Scale applies "
+            "unless Unit System is None. FBX always uses 100 cm per meter"
+        ),
         default=100.0,
         min=0.001,
         max=10000.0,
@@ -152,7 +156,7 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # UE VAT 3.0 帧间插值开关: 默认开启, 对齐项目全部 15 个上线 M_SBD_VAT 实例 (20~24 FPS 烘焙低显存平滑播放)
+    # 将帧间插值开关写入 UE 材质预设
     ue_interframe_interpolation: bpy.props.BoolProperty(
         name="Interframe Interpolation",
         description=(
@@ -163,16 +167,16 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # UE VAT 3.0 贴图排布策略: 默认定宽 1024 CustomSize (精确高度无 V 填充, 自动附加 _CustomSize 命名以通过 AssetCheck)
+    # 默认仍为 1024 定宽, 将 AUTO 追加到末尾以保留旧工程已存的枚举序号
     ue_layout_mode: bpy.props.EnumProperty(
         name="UE Texture Layout",
         description="Choose texture packing strategy for UE4/UE5 VAT 3.0",
         items=[
             (
                 "CUSTOM_WIDTH",
-                "CustomSize Fixed Width (1024)",
-                "Pack into fixed max width with exact height (frames x rows, zero V padding) "
-                "and _CustomSize filename tag matching project UE AssetCheck",
+                "CustomSize Fixed Width",
+                "Use a maximum width (default 1024), exact height (frames x rows) "
+                "and the _CustomSize filename tag",
             ),
             (
                 "POT",
@@ -183,6 +187,11 @@ class VATSettings(bpy.types.PropertyGroup):
                 "SINGLE_ROW",
                 "Single Row (Width = Vertices)",
                 "Width equals vertex count and height equals frame count",
+            ),
+            (
+                "AUTO",
+                "Auto (Fewest Pixels)",
+                "Choose the UE layout with the fewest pixels among valid candidates",
             ),
         ],
         default="CUSTOM_WIDTH",
@@ -420,7 +429,7 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # 默认关闭 (2 的幂多行排布, 符合 UE 项目 AssetCheck POT 规范); 开启后单行排布 (宽=顶点数, 高=帧数)
+    # OpenVAT 默认使用 2 的幂多行排布, 开启后每个顶点占一列
     use_single_row: bpy.props.BoolProperty(
         name="Use Single Row",
         description="Width of VAT in pixels becomes vertex count, height of VAT becomes frame count (exact)",
@@ -428,10 +437,10 @@ class VATSettings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
     )
 
-    # 仅 EXR32 生效: 开启后跳过 0-1 归一化直接输出真实浮点位移
+    # 仅 OpenVAT 标准模式的 EXR32 可跳过归一化
     no_remap: bpy.props.BoolProperty(
         name="No Remap",
-        description="Output in full precision, outside of 0-1 range (useful for Niagara and VFX systems)",
+        description="Write raw displacement to OpenVAT EXR32 without normalization, with Blender preview",
         default=False,
         translation_context=CONTEXT,
     )

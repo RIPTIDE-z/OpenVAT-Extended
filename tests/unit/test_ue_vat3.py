@@ -3,12 +3,13 @@
 
 """UE4/UE5 VAT 3.0 SBD 纯 Python 数学与协议单元测试 (不依赖 bpy)"""
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from source.core.contracts import AnimClip, BakeConfig, CapturedAnimation
+from source.core.contracts import AnimClip, BakeConfig, CapturedAnimation, validate_bake_config
 from source.core.coords import (
     blender_to_ue_positions,
     blender_to_ue_vectors,
@@ -74,8 +75,10 @@ def test_lambert_10bit_sphere_and_poles_float16_zero_nans():
     assert nan_count == 0
     assert not np.any(np.isnan(decoded))
     assert float(dots.mean()) > 0.99
-    # 南极 (0, 0, -1) 必须保持正相关, 不得翻转至北极
-    assert float(dots.min()) > 0.70
+    # 不仅防止南极翻转, 也限制格点投影的最差角误差
+    assert float(dots.min()) > 0.95
+    png, invalid = profile_ue.decode_lambert_10bit_ue4(np.rint(alpha * 65535) / 65535)
+    assert invalid == 0 and np.sum(png * normals, axis=-1).min() > 0.95
 
 
 @pytest.mark.parametrize(
@@ -302,6 +305,130 @@ def test_plan_layout_rejects_rows_above_1980():
     """折行数超过 SideFXLabs VAT 3.0 1980 行百位编码上限时 plan_layout 提前返回 None"""
     # 1981 * 8192 = 16,228,352 顶点在 8192 宽度下需 1981 行, 超过 1980 行上限
     assert profile_ue.plan_layout(1981 * 8192, 2, use_single_row=False) is None
+    assert profile_ue.plan_layout(0, 2) is None
+    assert profile_ue.plan_layout(100, 1) is None
+    assert profile_ue.plan_layout(8193, 2, use_single_row=True) is None
+    assert profile_ue.plan_layout(1, 8193, use_single_row=True) is None
+    auto = profile_ue.plan_layout(1025, 100, target_width="AUTO")
+    assert auto.width * auto.height <= 256 * 512
+
+
+@pytest.mark.parametrize("width", [1024, 2048, 4096, 8192])
+def test_full_width_addressing_and_repeat(width):
+    """用独立周期数据覆盖末列, 原保护量会把 4096 宽的 1595 列采到前一列"""
+    cfg = BakeConfig(Path(), "Ramp", 1, 2, protocol="ue_vat3_sbd", target_width=width, unit_scale=1)
+    cap = _make_sample_captured(2, width)
+    cap.deltas.fill(0)
+    cap.deltas[..., 0] = np.arange(width) % 100
+    layout = profile_ue.plan_layout(width, 2, target_width=width)
+    first = profile_ue.encode(cfg, cap, layout)
+    assert first.metadata["validation"]["max_position_error_cm"] == 0
+    mn = np.float32(first.bounds.min_xyz[1]) * np.float32(0.1)
+    pad = 1 - (np.ceil(mn) - mn)
+    slots = np.arange(width, dtype=np.float32)
+    cols = np.floor(((slots + 0.5) / width) * pad * width)
+    np.testing.assert_array_equal(cols, slots)
+    second = profile_ue.encode(cfg, cap, layout, in_place=True)
+    for a, b in zip(first.textures, second.textures, strict=True):
+        np.testing.assert_array_equal(a.pixels_rgba, b.pixels_rgba)
+    with pytest.raises(ValueError, match="in_place"):
+        profile_ue.encode(cfg, cap, layout)
+
+
+@pytest.mark.parametrize(
+    ("rows", "frames"), [(1, 2499), (4, 625), (21, 120), (4, 1024), (8, 1024), (1, 8192)]
+)
+def test_tall_canvas_roundtrip(rows, frames):
+    """有效高度接近半像素临界值或 8192 时, 两端均须解出精确整数帧"""
+    from scripts import ue_import_vat
+
+    h = rows * frames
+    bounds = profile_ue.pack_ue_vat3_bounds(
+        (-100, -100, -100), (100, 100, 100), rows, texture_size=(1024, h)
+    )
+    for module in (profile_ue, ue_import_vat):
+        decoded = module.decode_ue_vat3_bounds(*bounds, h)
+        assert decoded["num_frames"] == frames
+        assert abs(1 - decoded["v_pad"]) * h < 0.49
+
+
+def test_defaults_validation_and_limits():
+    """直接调用也执行格式、片段和浮点范围检查"""
+    cfg = BakeConfig(Path(), "Direct", 1, 4, protocol="ue_vat3_sbd")
+    assert (cfg.normal_mode, cfg.use_single_row, cfg.target_width) == ("QUATERNION", False, 1024)
+    clip = AnimClip("Clip", 1, 4, 24, True)
+    for overrides in [
+        {"image_format": "PNG8", "normal_mode": "COMPRESSED_ALPHA"},
+        {"mesh_format": "GLB"},
+        {"unit_scale": float("nan")},
+        {"frame_end": 1},
+        {"animations": (clip, clip)},
+        {"animations": (replace(clip, end_frame=5),)},
+        {"normal_mode": "PACKED"},
+        {"fps": 0},
+    ]:
+        with pytest.raises(ValueError):
+            validate_bake_config(replace(cfg, **overrides))
+    cap = _make_sample_captured(4, 8)
+    layout = profile_ue.plan_layout(8, 4)
+    for value in (np.nan, np.inf, 700.0):
+        cap.deltas[1, 0, 0] = value
+        with pytest.raises(ValueError):
+            profile_ue.encode(cfg, cap, layout)
+    cap.deltas[1, 0, 0] = 1.234
+    result = profile_ue.encode(replace(cfg, image_format="EXR32", export_mesh=False), cap, layout)
+    assert result.metadata["validation"]["max_position_error_cm"] == 0
+    assert result.metadata["mesh"]["file"] is None
+
+
+def test_ldr_motion_envelope_and_legacy_range():
+    """内嵌 LDR 必须包住运动顶点, Legacy 标量也应还原同一份位移"""
+    cfg = BakeConfig(Path(), "Motion", 1, 2, protocol="ue_vat3_sbd", image_format="PNG16")
+    cap = _make_sample_captured(2, 2)
+    cap.rest_positions[:] = [[10, 0, 0], [11, 0, 0]]
+    cap.deltas.fill(0)
+    cap.deltas[1, :, 0] = 1
+    result = profile_ue.encode(cfg, cap, profile_ue.plan_layout(2, 2))
+    preset = result.metadata["engine_presets"]["ue_vat3_sbd"]
+    assert result.bounds.max_xyz[0] >= 1200
+    assert preset["Bound Min"] == list(result.bounds.min_xyz)
+    assert preset["Bound Max"] == list(result.bounds.max_xyz)
+    assert result.metadata["validation"]["max_position_error_cm"] < 0.01
+
+
+def test_quaternion_block_boundaries(monkeypatch):
+    """小分块与整块得到相同朝向, 跨帧半球连续且不改写调用方数据"""
+    from source.core import coords
+
+    cap = _make_sample_captured(31, 17)
+    reference = build_tbn_quaternions_ue(cap.normals, cap.tangents)
+    for size in (4, 67):
+        monkeypatch.setattr(coords, "_TBN_BLOCK_SIZE", size)
+        actual = build_tbn_quaternions_ue(cap.normals, cap.tangents)
+        assert np.allclose(reference, actual, atol=1e-6)
+        assert np.min(np.sum(actual[1:] * actual[:-1], axis=-1)) >= -1e-6
+
+
+@pytest.mark.parametrize("width", [5, 8, 32])
+@pytest.mark.parametrize("order", ["ascending", "reversed"])
+def test_interleaved_scatter_direct_views(width, order):
+    """非整行尾部、非满宽 POT 和倒序必须保持每个通道与填充区不串位"""
+    from source.core.contracts import UVLayout
+    from source.core.layout import scatter_frames_interleaved
+
+    frames, verts = 5, 15
+    rows = (verts + width - 1) // width
+    layout = UVLayout(width, 32, frames, rows, order, "frame_major")
+    data = np.arange(frames * verts * 4, dtype=np.float32).reshape(frames, verts, 4)
+    canvas = np.zeros((32, width, 4), np.float32)
+    for channels in (slice(0, 3), 3):
+        scatter_frames_interleaved(canvas, data[..., channels], layout, channels)
+    expected = np.zeros_like(canvas)
+    for f in range(frames):
+        for v in range(verts):
+            slot = v if order == "ascending" else verts - 1 - v
+            expected[-1 - f * rows - slot // width, slot % width] = data[f, v]
+    np.testing.assert_array_equal(canvas, expected)
 
 
 def test_ue_vat3_in_place_false_preserves_caller_buffers():

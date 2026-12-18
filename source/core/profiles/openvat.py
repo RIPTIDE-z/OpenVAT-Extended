@@ -112,11 +112,22 @@ def _encode_custom(config, captured, uv_layout, *, in_place=True):
         maxs[ch] = np.float32(hi)
         metadata[attr] = {"Min": lo, "Max": hi, "Frames": num_frames}
 
+    # 保留上游按属性名查询的格式, 同时显式记录 RGB 的顺序和空槽
+    metadata["channels"] = [a if a and a.upper() != "NONE" else None for a in attrs]
     metadata["animations"] = [
+        {
+            "name": clip.name,
+            "startFrame": clip.start_frame,
+            "endFrame": clip.end_frame,
+            "framerate": clip.framerate,
+            "looping": clip.looping,
+        }
+        for clip in config.animations
+    ] or [
         {
             "startFrame": config.frame_start,
             "endFrame": config.frame_end,
-            "framerate": max(1, int(config.fps)),
+            "framerate": config.fps,
             "looping": True,
         }
     ]
@@ -131,7 +142,7 @@ def _encode_custom(config, captured, uv_layout, *, in_place=True):
         pixels_rgba=canvas,
         raw_format=config.image_format,
         is_normal=False,
-        reload_for_preview=True,
+        reload_for_preview=False,
     )
     return EncodedVAT(
         textures=(pos_artifact,),
@@ -142,11 +153,11 @@ def _encode_custom(config, captured, uv_layout, *, in_place=True):
         ),
         metadata_filename=f"{config.output_name}-remap_info.json",
         metadata=metadata,
-        enable_blender_preview=True,
+        enable_blender_preview=False,
     )
 
 
-def encode(config, captured, uv_layout, *, in_place=True):
+def encode(config, captured, uv_layout, *, in_place=False):
     """按 OpenVAT 协议将原始采集缓冲编码为贴图产物与元数据字典
 
     config BakeConfig 烘焙配置
@@ -155,13 +166,19 @@ def encode(config, captured, uv_layout, *, in_place=True):
     in_place 为 True 时原地归一化最小化内存峰值, 多协议扇出复用缓冲时可传 False
     返回 EncodedVAT 标准化产物
     """
+    if config.protocol != "openvat" or uv_layout is None or uv_layout.row_layout != "wrap_major":
+        raise ValueError("OpenVAT 排布或协议不匹配")
+    packed = config.encode_type == "DEFAULT" and config.normal_mode == "PACKED"
+    if config.num_frames * uv_layout.num_wraps * (2 if packed else 1) > uv_layout.height:
+        raise ValueError("OpenVAT 画布高度不足")
+    captured.validate(config, uv_layout, in_place=in_place)
     if captured.mode == "CUSTOM":
         return _encode_custom(config, captured, uv_layout, in_place=in_place)
 
     deltas = captured.deltas if in_place else captured.deltas.copy()
-    normals = (
-        captured.normals if (in_place or captured.normals is None) else captured.normals.copy()
-    )
+    normals = None
+    if config.normal_mode != "NONE":
+        normals = captured.normals if in_place else captured.normals.copy()
     raw_min = deltas.min(axis=(0, 1))
     raw_max = deltas.max(axis=(0, 1))
     overall_min = [round_to_nearest_ten(float(v), math.floor) for v in raw_min]
@@ -172,6 +189,7 @@ def encode(config, captured, uv_layout, *, in_place=True):
             "Min": overall_min,
             "Max": overall_max,
             "Frames": config.num_frames,
+            "remapped": not config.no_remap,
         },
         "animations": {
             clip.name: {
