@@ -13,12 +13,17 @@
     print(report["passed"], report["checks"])
 """
 
+import gc
 import hashlib
 import json
 import math
 import os
+import queue
 import re
 import struct
+import sys
+import threading
+import traceback
 from pathlib import Path, PureWindowsPath
 
 try:
@@ -35,6 +40,21 @@ _SWITCHES = (_LEGACY, _AUTO, _COMPRESSED, _ALPHA, "Interframe Interpolation")
 _TEXTURE_PARAMS = {"position": "Position Texture", "rotation": "Rotation Texture"}
 _OWNER_TAG = "OpenVAT.SourceRole"
 _F32 = struct.Struct("<f")
+# Tk 窗口属于后台线程; 游戏线程只登记任务, 不调用 root.update 或 mainloop
+# schedule 非空时, 任务改由计时器在 Slate 回调返回后执行, 避免导入重入该回调
+_ui_bridge = {
+    "thread": None,
+    "tick": None,
+    "jobs": None,
+    "commands": None,
+    "busy": False,
+    "root": None,
+    "schedule": None,
+    "timer": None,
+    "timer_proc": None,
+    "in_tick": False,
+    "again": False,
+}
 
 
 def _f32(value):
@@ -1051,8 +1071,23 @@ def _normalize_cb_folder(raw_path):
     return ""
 
 
-def _warn(message):
+def _emit_warning(message):
+    """只在游戏线程写 UE 日志"""
     getattr(unreal, "log_warning", print)(f"OpenVAT: {message}")
+
+
+def _on_dialog_thread():
+    """当前调用是否位于 Tk 窗口线程"""
+    thread = _ui_bridge["thread"]
+    return thread is not None and thread is threading.current_thread()
+
+
+def _warn(message):
+    # 目录扫描在 Tk 线程, 再把日志送回游戏线程会卡住窗口, 也可能和 Tcl 回收死锁
+    if _on_dialog_thread():
+        sys.stderr.write(f"OpenVAT: {message}\n")
+    else:
+        _emit_warning(message)
 
 
 def _detect_cb_folder(eul):
@@ -1137,28 +1172,31 @@ def _execute_dialog_import(root, messagebox, state):
         messagebox.showerror("Invalid Speed", "播放速度倍率必须为数字。", parent=root)
         return None
 
-    def confirm(paths):
-        return messagebox.askyesno(
-            "确认覆盖 OpenVAT 资产",
-            "以下资产属于同一清单, 覆盖将修改当前资产, 无法自动回滚。是否继续?\n"
-            + "\n".join(paths),
-            default="no",
-            parent=root,
-        )
+    # 先在 Tk 线程读完变量, 游戏线程不能访问 StringVar
+    dest = state["dest"].get().strip()
+    playback = _PLAYBACK_MODES[state["auto_play"].get()] if create_mi else None
 
-    try:
-        rep = import_vat_asset(
+    def run_import():
+        # 覆盖确认发生在游戏线程, 使用引擎对话框, 不再从该线程调用 Tk
+        return import_vat_asset(
             vat_json_path=jpath,
-            dest_content_folder=state["dest"].get().strip(),
+            dest_content_folder=dest,
             parent_material_path=parent_path,
             create_material=create_mi,
-            auto_playback=_PLAYBACK_MODES[state["auto_play"].get()] if create_mi else None,
+            auto_playback=playback,
             playback_speed=speed,
             assign_material=create_mi,
             save_assets=True,
             sync_browser=True,
-            _confirm_overwrite=confirm,
+            _confirm_overwrite=lambda paths: _editor_confirm(
+                "确认覆盖 OpenVAT 资产",
+                "以下资产属于同一清单, 覆盖将修改当前资产, 无法自动回滚。是否继续?\n"
+                + "\n".join(paths),
+            ),
         )
+
+    try:
+        rep = _call_editor(run_import)
     except _ImportCancelled:
         return None
     except Exception as exc:
@@ -1180,17 +1218,22 @@ def _execute_dialog_import(root, messagebox, state):
 
 def _browse_manifest(root, filedialog, state, default_json_dir):
     """选择 *.vat.json 清单: 优先调用 UE 原生 C++ 文件选择框 (规避 Windows COM 冲突), 否则回退 Tk"""
-    root.attributes("-topmost", False)
-    root.update()
     picked = ""
     try:
-        picker = getattr(unreal, "CAFilePickerStatics", None) if unreal is not None else None
-        if picker is not None and hasattr(picker, "ca_open_file_picker"):
-            res = picker.ca_open_file_picker(
-                "OpenVAT Manifest (*.vat.json)|*.vat.json|JSON Files (*.json)|*.json"
-            )
-            picked = str(res or "").strip()
-        else:
+
+        def use_native_picker():
+            picker = getattr(unreal, "CAFilePickerStatics", None) if unreal is not None else None
+            if picker is None or not hasattr(picker, "ca_open_file_picker"):
+                return None
+            return str(
+                picker.ca_open_file_picker(
+                    "OpenVAT Manifest (*.vat.json)|*.vat.json|JSON Files (*.json)|*.json"
+                )
+                or ""
+            ).strip()
+
+        picked = _call_editor(use_native_picker)
+        if picked is None:
             cur = state["json"].get().strip()
             init_dir = (
                 str(Path(cur).parent)
@@ -1204,8 +1247,7 @@ def _browse_manifest(root, filedialog, state, default_json_dir):
                 filetypes=[("OpenVAT Manifest", "*.vat.json"), ("JSON Files", "*.json")],
             )
     finally:
-        root.lift()
-        root.focus_force()
+        root.deiconify()
     if picked:
         state["json"].set(picked)
 
@@ -1347,7 +1389,7 @@ def _pick_ue_folder_popup(root, tk, ttk, simpledialog, messagebox, state, conten
     win.title("选择 UE Content 目标目录 (/Game)")
     win.geometry(f"{max(600, line_h * 28)}x{max(480, line_h * 22)}")
     win.transient(root)
-    win.grab_set()
+    win.lift()
 
     cur_label = tk.StringVar(win, value=state["dest"].get().strip() or "/Game")
     tk.Label(win, textvariable=cur_label, anchor="w").pack(fill="x", padx=10, pady=(8, 4))
@@ -1542,13 +1584,13 @@ def _pick_parent_material_popup(root, tk, ttk, state):
     line_h = tkfont.Font(root=root, name="TkDefaultFont", exists=True).metrics("linespace")
     row_h = max(28, int(line_h * 1.6))
 
-    # 注册表查询失败时不创建带独占焦点的空窗口
-    all_mats = _list_project_materials()
+    # 注册表查询在游戏线程执行, 失败时不创建带独占焦点的空窗口
+    all_mats = _call_editor(_list_project_materials)
     win = tk.Toplevel(root)
     win.title("选择 UE 父材质 (按目录层级浏览 / 支持关键词搜索)")
     win.geometry(f"{max(680, line_h * 34)}x{max(500, line_h * 22)}")
     win.transient(root)
-    win.grab_set()
+    win.lift()
 
     search_var = tk.StringVar(win, value="VAT")
     cur_label = tk.StringVar(win, value=state["mat"].get().strip() or "请选择具体材质节点")
@@ -1575,66 +1617,208 @@ def _pick_parent_material_popup(root, tk, ttk, state):
     _bind_material_search(win, tree, search_var, cur_label, all_mats, state["mat"], button)
 
 
-def _attach_slate_pump(root):
-    """由编辑器主线程驱动 Tk, 防止打开选择窗口后整个 UE 编辑器被 mainloop 占用"""
+def _slate_tick_api():
+    """返回 (注册, 注销), UE4.26 与 UE5 都把回调放在 unreal 模块上"""
+    if unreal is None:
+        return None
     register = getattr(unreal, "register_slate_post_tick_callback", None)
     unregister = getattr(unreal, "unregister_slate_post_tick_callback", None)
-    if not callable(register) or not callable(unregister):
-        return False
-    busy = False
-    closed = False
+    if callable(register) and callable(unregister):
+        return register, unregister
+    return None
 
-    def close(event):
-        nonlocal closed
-        if event.widget is root and not closed:
-            closed = True
-            unregister(handle)
 
-    def tick(_delta):
-        nonlocal busy
-        # 原生文件框或导入任务可能递归进入 Slate, 不能在同一个 Tk 回调中再次泵消息
-        if closed or busy:
-            return
-        busy = True
+def _call_editor(fn, *args):
+    """Tk 线程把 unreal 工作交给游戏线程, 游戏线程上的调用直接执行"""
+    if not _on_dialog_thread():
+        return fn(*args)
+    done = queue.Queue()
+    _ui_bridge["jobs"].put((fn, args, done))
+    value, error = done.get()
+    if error is not None:
+        raise error
+    return value
+
+
+def _jobs_pending():
+    jobs = _ui_bridge["jobs"]
+    return jobs is not None and not jobs.empty()
+
+
+def _drain_editor_jobs():
+    """执行已经排队的 unreal 任务, 异常原样交还等待中的 Tk 线程"""
+    jobs = _ui_bridge["jobs"]
+    if jobs is None:
+        return
+    while True:
         try:
-            root.update()
+            fn, args, done = jobs.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            done.put((fn(*args), None))
+        except Exception as exc:
+            done.put((None, exc))
+
+
+def _release_tick_if_dialog_closed():
+    """ident 在 start 之前是 None, 线程退出后仍保留, 避免首帧误注销尚未启动的窗口"""
+    thread = _ui_bridge["thread"]
+    handle = _ui_bridge["tick"]
+    if (
+        handle is not None
+        and thread is not None
+        and thread.ident is not None
+        and not thread.is_alive()
+    ):
+        _ui_bridge["tick"] = None
+        _ui_bridge["thread"] = None
+        unreal.unregister_slate_post_tick_callback(handle)
+
+
+def _editor_user32():
+    """单独加载 user32, 避免改进程里已经设置过的函数签名"""
+    import ctypes
+    from ctypes import wintypes
+
+    dll = getattr(_editor_user32, "dll", None)
+    if dll is None:
+        dll = ctypes.WinDLL("user32", use_last_error=True)
+        dll.SetTimer.argtypes = [
+            wintypes.HWND,
+            ctypes.c_void_p,
+            wintypes.UINT,
+            ctypes.c_void_p,
+        ]
+        dll.SetTimer.restype = ctypes.c_void_p
+        dll.KillTimer.argtypes = [wintypes.HWND, ctypes.c_void_p]
+        dll.KillTimer.restype = wintypes.BOOL
+        _editor_user32.dll = dll
+    return dll
+
+
+def _kill_editor_timer():
+    timer = _ui_bridge["timer"]
+    _ui_bridge["timer"] = None
+    if type(timer) is not int or timer == 0:
+        return
+    _editor_user32().KillTimer(None, timer)
+
+
+def _schedule_editor_jobs():
+    """用线程计时器把任务推迟到当前 Slate 回调返回之后"""
+    import ctypes
+    from ctypes import wintypes
+
+    if _ui_bridge["timer_proc"] is None:
+        proto = ctypes.WINFUNCTYPE(
+            None, wintypes.HWND, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD
+        )
+
+        def _proc(_hwnd, _msg, _event, _elapsed):
+            try:
+                _editor_timer_fired()
+            except Exception:
+                sys.stderr.write(f"OpenVAT 编辑器任务异常:\n{traceback.format_exc()}\n")
+
+        # 必须留住回调对象, 否则计时器触发时函数指针已经失效
+        _ui_bridge["timer_proc"] = proto(_proc)
+    timer_id = _editor_user32().SetTimer(None, None, 1, _ui_bridge["timer_proc"])
+    if not timer_id:
+        _ui_bridge["timer"] = None
+        _editor_timer_fired()
+        return
+    if _ui_bridge["timer"] is True:
+        _ui_bridge["timer"] = timer_id
+
+
+def _editor_timer_fired():
+    """在消息循环里执行排队任务; 若仍处于 Slate 回调则只标记下一次"""
+    _kill_editor_timer()
+    if _ui_bridge["in_tick"] or _ui_bridge["busy"]:
+        _ui_bridge["again"] = True
+        return
+    _ui_bridge["busy"] = True
+    try:
+        _drain_editor_jobs()
+    finally:
+        _ui_bridge["busy"] = False
+    if _jobs_pending() and _ui_bridge["schedule"] is not None:
+        _ui_bridge["timer"] = True
+        _ui_bridge["schedule"]()
+    else:
+        _release_tick_if_dialog_closed()
+
+
+def _editor_confirm(title, message):
+    """在游戏线程弹出是否确认, 缺少对话框接口时拒绝覆盖"""
+    dialog = getattr(unreal, "EditorDialog", None)
+    msg_type = getattr(getattr(unreal, "AppMsgType", None), "YES_NO", None)
+    yes = getattr(getattr(unreal, "AppReturnType", None), "YES", None)
+    show = getattr(dialog, "show_message", None)
+    if not callable(show) or msg_type is None or yes is None:
+        _emit_warning(message)
+        return False
+    return show(title, message, msg_type) == yes
+
+
+def _run_editor_jobs(_delta):
+    """Slate 回调只负责登记任务, 真正的导入留到回调返回后的计时器"""
+    if _ui_bridge["busy"]:
+        return
+    schedule = _ui_bridge["schedule"]
+    if schedule is None:
+        _ui_bridge["busy"] = True
+        try:
+            _drain_editor_jobs()
+            _release_tick_if_dialog_closed()
         finally:
-            busy = False
+            _ui_bridge["busy"] = False
+        return
+    _ui_bridge["in_tick"] = True
+    try:
+        if _jobs_pending() and not _ui_bridge["timer"]:
+            _ui_bridge["timer"] = True
+            schedule()
+        elif not _jobs_pending():
+            _release_tick_if_dialog_closed()
+    finally:
+        _ui_bridge["in_tick"] = False
+        if _ui_bridge["again"]:
+            _ui_bridge["again"] = False
+            if _jobs_pending() and not _ui_bridge["timer"]:
+                _ui_bridge["timer"] = True
+                schedule()
 
-    handle = register(tick)
-    root.bind("<Destroy>", close, add="+")
-    return True
+
+def _ensure_tcl_env():
+    """UE 自带 Python 未设置 Tcl 库路径时补上, 避免后台线程创建窗口失败"""
+    tcl_root = Path(sys.prefix) / "tcl"
+    for var, sub in (("TCL_LIBRARY", "tcl8.6"), ("TK_LIBRARY", "tk8.6")):
+        path = tcl_root / sub
+        if var not in os.environ and path.is_dir():
+            os.environ[var] = str(path)
 
 
-def open_import_dialog(
-    *,
-    default_dest_folder="",
-    default_parent_material="",
-    default_json_dir="",
-    non_blocking=False,
-):
-    """唤起桌面导入窗口, 全部路径均支持图形化浏览选择并一键导入模型、贴图与可选创建材质实例
+def _dialog_thread(context):
+    """Tk 的 mainloop 只运行在这条线程, 结束后在本线程回收 Tcl 变量"""
+    try:
+        _ensure_tcl_env()
+        _run_dialog_window(context)
+    except Exception:
+        sys.stderr.write(f"OpenVAT 导入窗口异常:\n{traceback.format_exc()}\n")
+    finally:
+        _ui_bridge["root"] = None
+        gc.collect()
 
-    - *.vat.json 清单: 优先调用 UE 原生 C++ 文件选择框 (CAFilePickerStatics)
-    - UE 目标目录: 内置 /Game 懒加载目录树浏览器 (支持新建子目录, 规避 Windows COM 冲突)
-    - 父材质路径: 内置 AssetRegistry 可搜索材质选择器 (默认置顶 VAT 材质)
-    - non_blocking=True 时优先使用 Slate 回调并立即返回 None, 默认同步调用返回报告
-    """
-    if unreal is None:
-        raise RuntimeError("open_import_dialog must be executed inside Unreal Engine Python")
 
+def _run_dialog_window(context):
+    """在 Tk 线程创建导入窗口并运行自己的消息循环, 不调用 unreal"""
     import tkinter as tk
     from tkinter import filedialog, messagebox, simpledialog, ttk
 
-    # 模块重载时仍复用同一个导入窗口, 不重复注册 Tick
-    current = getattr(tk, "_default_root", None)
-    if getattr(current, "_openvat_importer", False):
-        current.deiconify()
-        current.lift()
-        return None
-    content_root = _get_content_root()
-    cb_dest, cb_mat = _detect_editor_defaults()
-    result_box = {"report": None}
+    content_root = context["content_root"]
+    default_json_dir = context["default_json_dir"]
     root = tk.Tk()
     root._openvat_importer = True
     # UE 嵌入 Python 时没有可见终端, Tk 默认异常处理会让选择器看起来无响应
@@ -1645,13 +1829,12 @@ def open_import_dialog(
     # 允许横向拉伸并由 Tk 按当前系统 DPI 自动计算窗口尺寸, 避免高分屏 (150%/200%) 裁掉右侧按钮列
     root.resizable(True, False)
     root.columnconfigure(1, weight=1)
-    root.lift()
-    root.focus_force()
+    root.deiconify()
 
     state = {
         "json": tk.StringVar(root, value=""),
-        "dest": tk.StringVar(root, value=default_dest_folder or cb_dest),
-        "mat": tk.StringVar(root, value=default_parent_material or cb_mat),
+        "dest": tk.StringVar(root, value=context["default_dest_folder"] or context["cb_dest"]),
+        "mat": tk.StringVar(root, value=context["default_parent_material"] or context["cb_mat"]),
         "create_mi": tk.BooleanVar(root, value=True),
         "auto_play": tk.StringVar(root, value="按清单"),
         "speed": tk.StringVar(root, value="1.0"),
@@ -1665,9 +1848,7 @@ def open_import_dialog(
         ent_speed.configure(state="normal" if _speed_enabled(state) else "disabled")
 
     def on_confirm():
-        rep = _execute_dialog_import(root, messagebox, state)
-        if rep is not None:
-            result_box["report"] = rep
+        if _execute_dialog_import(root, messagebox, state) is not None:
             root.destroy()
 
     pad = {"padx": 6, "pady": 6}
@@ -1741,11 +1922,92 @@ def open_import_dialog(
     req_h = root.winfo_reqheight() + 12
     root.geometry(f"{req_w}x{req_h}")
     root.minsize(req_w, req_h)
-
-    if non_blocking and _attach_slate_pump(root):
-        return None
+    _ui_bridge["root"] = root
+    root.after(100, lambda: _poll_dialog(root))
     root.mainloop()
-    return result_box["report"]
+
+
+def _poll_dialog(root):
+    """在 Tk 线程把已打开的窗口重新带到前面, 窗口关闭后停止计时"""
+    try:
+        if not root.winfo_exists():
+            return
+        commands = _ui_bridge["commands"]
+        if commands is not None:
+            while True:
+                try:
+                    command = commands.get_nowait()
+                except queue.Empty:
+                    break
+                if command == "lift":
+                    root.deiconify()
+        root.after(100, lambda: _poll_dialog(root))
+    except Exception:
+        return
+
+
+def open_import_dialog(
+    *,
+    default_dest_folder="",
+    default_parent_material="",
+    default_json_dir="",
+    non_blocking=False,
+):
+    """在后台线程打开导入窗口, 立即返回, 导入结果由窗口自己提示
+
+    编辑器主线程只通过 Slate 回调执行 unreal 操作
+    没有该回调时拒绝打开窗口, 避免 mainloop 占住编辑器
+    non_blocking 仅为兼容已注册菜单, 两种调用都不阻塞
+    """
+    if unreal is None:
+        raise RuntimeError("open_import_dialog must be executed inside Unreal Engine Python")
+    if not non_blocking:
+        _emit_warning("导入窗口在后台运行, 结果在窗口中显示, 不再阻塞编辑器")
+    api = _slate_tick_api()
+    if api is None:
+        raise RuntimeError(
+            "当前引擎没有 Slate 刷新回调, 不能打开导入窗口。请直接调用 import_vat_asset()"
+        )
+    thread = _ui_bridge["thread"]
+    if thread is not None and thread.is_alive():
+        _ui_bridge["commands"].put("lift")
+        return None
+    register, unregister = api
+    old_tick = _ui_bridge["tick"]
+    if old_tick is not None:
+        unregister(old_tick)
+        _ui_bridge["tick"] = None
+    cb_dest, cb_mat = _detect_editor_defaults()
+    context = {
+        "content_root": _get_content_root(),
+        "cb_dest": cb_dest,
+        "cb_mat": cb_mat,
+        "default_dest_folder": default_dest_folder,
+        "default_parent_material": default_parent_material,
+        "default_json_dir": default_json_dir,
+    }
+    _ui_bridge["jobs"] = queue.Queue()
+    _ui_bridge["commands"] = queue.Queue()
+    _ui_bridge["busy"] = False
+    _ui_bridge["schedule"] = _schedule_editor_jobs
+    _ui_bridge["timer"] = None
+    _ui_bridge["again"] = False
+    worker = threading.Thread(
+        target=_dialog_thread, args=(context,), name="OpenVATImportTk", daemon=True
+    )
+    # 先记下线程再注册回调, 回调若在注册时立即执行也不会把未启动的窗口当成已退出
+    _ui_bridge["thread"] = worker
+    _ui_bridge["tick"] = register(_run_editor_jobs)
+    try:
+        worker.start()
+    except Exception:
+        handle = _ui_bridge["tick"]
+        _ui_bridge["tick"] = None
+        _ui_bridge["thread"] = None
+        if handle is not None:
+            unregister(handle)
+        raise
+    return None
 
 
 def register_ue_menu(

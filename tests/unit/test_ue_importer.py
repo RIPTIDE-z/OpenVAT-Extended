@@ -796,13 +796,25 @@ def test_dialog_playback_and_explicit_overwrite(editor, tmp_path, mode, expected
     mi = editor.load_asset(report["assets"]["material_instance"])
     assert mi.params["Auto Playback"] is expected
     assert mi.params["Playback Speed"] == (1.25 if expected else 1.0)
-    box.askyesno.return_value = False
+    # 覆盖确认走引擎对话框, 没有该接口时拒绝覆盖, 也不再调用 Tk
     assert ue_import_vat._execute_dialog_import(None, box, state) is None
     assert len(editor.tasks) == 3
-    box.askyesno.assert_called_once()
-    box.askyesno.return_value = True
+    box.askyesno.assert_not_called()
+    yes_no, yes = object(), object()
+    answers = []
+
+    def show_message(_title, message, msg_type):
+        assert msg_type is yes_no and "/Game/VAT/SM_Demo" in message
+        answers.append(True)
+        return yes if len(answers) > 1 else object()
+
+    editor.api.AppMsgType = NS(YES_NO=yes_no)
+    editor.api.AppReturnType = NS(YES=yes)
+    editor.api.EditorDialog = NS(show_message=show_message)
+    assert ue_import_vat._execute_dialog_import(None, box, state) is None
+    assert len(editor.tasks) == 3 and answers == [True]
     assert ue_import_vat._execute_dialog_import(None, box, state)["passed"]
-    assert len(editor.tasks) == 6
+    assert len(editor.tasks) == 6 and len(answers) == 2
 
 
 def test_browser_defaults_use_data_only_and_ue_array(editor):
@@ -877,25 +889,87 @@ class _Tree:
         assert node in self.nodes
 
 
-def test_slate_pump_is_non_reentrant_and_released(editor):
-    """主线程回调只泵一次消息, 销毁子窗口不能提前卸载主窗口的回调"""
-    root = Mock()
-    assert not ue_import_vat._attach_slate_pump(root)
-    editor.api.register_slate_post_tick_callback = Mock(return_value="handle")
+def test_dialog_refuses_to_block_without_slate_tick(editor):
+    """没有编辑器回调时不得创建 Tk 或进入 mainloop"""
+    assert ue_import_vat.unreal is editor.api
+    with pytest.raises(RuntimeError, match="Slate"):
+        ue_import_vat.open_import_dialog()
+    assert ue_import_vat._ui_bridge["thread"] is None
+
+
+def test_editor_jobs_are_serialized_and_released(editor):
+    """游戏线程执行排队任务, 模态重入不再取任务, 窗口线程退出后注销回调"""
+    import queue
+
     editor.api.unregister_slate_post_tick_callback = Mock()
-    assert ue_import_vat._attach_slate_pump(root)
-    tick = editor.api.register_slate_post_tick_callback.call_args.args[0]
-    destroy = root.bind.call_args.args[1]
-    root.update.side_effect = lambda: tick(0.01)
-    tick(0.01)
-    root.update.assert_called_once()
-    destroy(NS(widget=Mock()))
-    editor.api.unregister_slate_post_tick_callback.assert_not_called()
-    destroy(NS(widget=root))
-    destroy(NS(widget=root))
-    tick(0.1)
-    root.update.assert_called_once()
-    editor.api.unregister_slate_post_tick_callback.assert_called_once_with("handle")
+    bridge = ue_import_vat._ui_bridge
+    previous = dict(bridge)
+    bridge.update(
+        thread=None,
+        tick="handle",
+        jobs=queue.Queue(),
+        commands=queue.Queue(),
+        busy=False,
+        root=None,
+    )
+    try:
+        assert ue_import_vat._call_editor(lambda: 3) == 3
+        done = queue.Queue()
+        bridge["jobs"].put((lambda: 7, (), done))
+        ue_import_vat._run_editor_jobs(0.0)
+        assert done.get_nowait() == (7, None)
+
+        def boom():
+            raise RuntimeError("x")
+
+        failed = queue.Queue()
+        bridge["jobs"].put((boom, (), failed))
+        ue_import_vat._run_editor_jobs(0.0)
+        value, error = failed.get_nowait()
+        assert value is None and str(error) == "x"
+
+        calls = []
+
+        def nested():
+            calls.append("in")
+            ue_import_vat._run_editor_jobs(0.0)
+            calls.append("out")
+
+        bridge["jobs"].put((nested, (), queue.Queue()))
+        ue_import_vat._run_editor_jobs(0.0)
+        assert calls == ["in", "out"]
+
+        bridge["thread"] = Mock(is_alive=lambda: False, ident=None)
+        bridge["tick"] = "pending"
+        ue_import_vat._run_editor_jobs(0.0)
+        editor.api.unregister_slate_post_tick_callback.assert_not_called()
+        assert bridge["tick"] == "pending"
+
+        bridge["thread"] = Mock(is_alive=lambda: False, ident=1)
+        bridge["tick"] = "handle"
+        ue_import_vat._run_editor_jobs(0.0)
+        editor.api.unregister_slate_post_tick_callback.assert_called_once_with("handle")
+        assert bridge["tick"] is None and bridge["thread"] is None
+
+        armed = []
+        done = queue.Queue()
+        bridge.update(
+            thread=None,
+            tick=None,
+            jobs=queue.Queue(),
+            schedule=lambda: armed.append("arm"),
+            timer=None,
+            again=False,
+            in_tick=False,
+        )
+        bridge["jobs"].put((lambda: 5, (), done))
+        ue_import_vat._run_editor_jobs(0.0)
+        assert armed == ["arm"] and done.empty()
+        ue_import_vat._editor_timer_fired()
+        assert done.get_nowait() == (5, None)
+    finally:
+        bridge.clear()
+        bridge.update(previous)
 
 
 def test_search_invalidates_selection_during_debounce_and_cleans_on_close():
